@@ -36,6 +36,80 @@ class DraftLogTest(unittest.TestCase):
                  allowSubsetChampionPicks=True,actions=[[dict(actorCellId=7,type='pick',completed=bool(hero))]])
         self.write('rcp-be-lol-champ-select| /lol-champ-select/v1/session: '+json.dumps(row),ending)
 
+    def queued_select(self, mode='KIWI', custom=False, create=True, ready=True, refresh=None):
+        self.write("rcp-be-lol-gameflow| GameflowStateMachine LogStateEntry:OnEnterQueue 'Gameflow::Matchmaking'")
+        self.write('rcp-be-lol-gameflow| UpdateQueueData: '+json.dumps(dict(gameMode=mode, isCustom=custom)))
+        if ready:
+            self.write("rcp-be-lol-gameflow| GameflowStateMachine LogStateEntry:OnEnterReadyCheck 'Gameflow::ReadyCheck'")
+        if refresh:
+            self.write('rcp-be-lol-gameflow| UpdateQueueData: '+json.dumps(dict(gameMode=refresh, isCustom=False)))
+        if create:
+            self.write("rcp-be-lol-champ-select| Creating champ select session.")
+        self.write("rcp-be-lol-gameflow| GameflowStateMachine LogStateEntry:OnEnterChampSelect 'Gameflow::ChampSelect'")
+
+    def test_live_kiwi_previews_only_visible_titles_before_session(self):
+        self.assertIsNone(self.tracker.poll())  # Attach before the new game.
+        self.queued_select()
+        with patch.object(gs,'_refresh_champions',side_effect=AssertionError('No champion yet')):
+            event=self.tracker.poll()
+        self.assertIsNone(event['heroId'])
+        d=event['draft']
+        self.assertTrue(d['initialSelectionPending'] and d['readInitialTitles'] and d['initialPreview'])
+        self.assertTrue(0 < d['initialPreviewUntil']-time.time() <= logs._PREVIEW_SECONDS)
+        self.assertTrue({'bench','team','selfChampionId','initialChoices'}.isdisjoint(d))
+        self.assertIsNone(self.tracker.poll())
+        # Even with no IDs or team rows the session must replace the preview.
+        self.session(0)
+        self.assertNotIn('initialPreview',self.tracker.poll()['draft'])
+        self.session(901)
+        self.assertEqual(self.tracker.poll()['heroId'],901)
+
+    def test_startup_nonkiwi_custom_and_incomplete_sequences_never_preview(self):
+        self.queued_select()
+        self.assertIsNone(self.tracker.poll())
+        for options in (dict(mode='ARAM'),dict(custom=True),dict(create=False),dict(ready=False),
+                        dict(refresh='ARAM'),dict(mode='ARAM',refresh='KIWI')):
+            with self.subTest(options=options):
+                self.queued_select(**options)
+                self.assertIsNone(self.tracker.poll())
+        self.queued_select()
+        with patch.object(gs,'_lcu_client_presence',return_value=(7,)):
+            self.assertIsNone(self.tracker.poll())
+
+    def test_late_create_can_only_confirm_a_pending_kiwi_game(self):
+        self.tracker.poll()
+        self.queued_select(create=False, refresh='KIWI')
+        self.assertIsNone(self.tracker.poll())
+        self.write("rcp-be-lol-champ-select| Creating champ select session.")
+        self.assertTrue(self.tracker.poll()['draft']['initialPreview'])
+        self.queued_select(create=False)
+        self.session(901)
+        self.write("rcp-be-lol-champ-select| Creating champ select session.")
+        self.assertEqual(self.tracker.poll()['heroId'],901)
+
+    def test_preview_expires_even_if_log_stops_and_session_always_wins(self):
+        self.tracker.poll()
+        self.queued_select()
+        deadline=self.tracker.poll()['draft']['initialPreviewUntil']
+        self.reader.poll((1,),(2,),now=deadline)
+        self.assertIsNone(self.reader.draft)
+        self.assertIsNone(self.tracker.poll())
+        self.queued_select()
+        self.assertIsNotNone(self.tracker.poll())
+        self.session(11,cell=4)
+        self.assertIsNone(self.tracker.poll())
+        self.queued_select()
+        self.assertIsNotNone(self.tracker.poll())
+        self.write('rcp-be-lol-champ-select| Deleting champ select session.')
+        self.assertIsNone(self.tracker.poll())
+        self.queued_select()
+        self.assertIsNotNone(self.tracker.poll())
+        self.phase.return_value='ChampSelect'
+        with patch.object(gs,'lcu_draft',return_value={'selfChampionId':11}):
+            self.assertEqual(self.tracker.poll()['heroId'],11)
+        self.phase.return_value=None
+        self.assertIsNone(self.tracker.poll())
+
     def test_initial_pick_swap_and_exit(self):
         self.session(0)
         start=self.tracker.poll()

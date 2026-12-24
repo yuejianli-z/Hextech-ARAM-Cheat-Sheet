@@ -64,8 +64,14 @@ class ButtonDetector:
 
     def similarity(self, crop):
         """crop: PIL 图片 (按钮区域)。返回 0~1 的最大相似度。"""
-        arr = np.array(crop.convert('RGB'))
-        img = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        arr = np.asarray(crop if crop.mode == 'RGB' else crop.convert('RGB'))
+        return self._similarity_bgr(cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
+
+    def similarity_bgra(self, shot):
+        """Read the native MSS buffer once; do not round-trip through Pillow."""
+        return self._similarity_bgr(cv2.cvtColor(np.asarray(shot), cv2.COLOR_BGRA2BGR))
+
+    def _similarity_bgr(self, img):
         th, tw = self.template.shape[:2]
         scale = min(img.shape[1] / tw, img.shape[0] / th)
         tpl = self.template

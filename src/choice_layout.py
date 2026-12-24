@@ -33,19 +33,157 @@ def muted_frame_edge(rgb):
     if rgb.size == 0:
         return False
     r, g, b = [rgb[:, :, i] for i in range(3)]
+    low = rgb.min(axis=2)
+    return _muted_rail(r,g,b,low,rgb.max(axis=2)-low)
+
+
+def _muted_rail(r,g,b,low,spread):
     # Require a muted pink/silver color and a long vertical run. A few bright
     # pixels or a broad patch of color on a gameplay frame are insufficient.
-    muted = ((rgb.min(axis=2) >= 68) & (r >= 96) & (r >= g * np.float32(.96))
-             & (b >= g * np.float32(.85)) & (rgb.max(axis=2) - rgb.min(axis=2) <= 80))
-    return np.count_nonzero(muted.mean(axis=0) >= .73) >= max(2, round(rgb.shape[1] * .16))
+    muted = ((low >= 68) & (r >= 96) & (r >= g * np.float32(.96))
+             & (b >= g * np.float32(.85)) & (spread <= 80))
+    return np.count_nonzero(muted.mean(axis=0) >= .73) >= max(2, round(r.shape[1] * .16))
 
 
-def locate(image,footprints=None,expected_count=None,footer_heights=None):
-    original=image.size
-    im=image.convert('RGB');im.thumbnail((1280,720))
-    a=np.asarray(im);h,w=a.shape[:2]
+def _frame_mask(a):
     r,g,b=[a[:,:,i] for i in range(3)]
-    mask=((r>145)&(g>115)&(b>65)&(r>b*np.float32(1.18))&(g>b*np.float32(1.08))&(r>g*np.float32(.98))) | ((a.min(axis=2)>130)&((a.max(axis=2)-a.min(axis=2))<100))
+    return ((r>145)&(g>115)&(b>65)&(r>b*np.float32(1.18))&(g>b*np.float32(1.08))&(r>g*np.float32(.98))) | ((a.min(axis=2)>130)&((a.max(axis=2)-a.min(axis=2))<100))
+
+
+def _rail_regions(box):
+    x,y,bw,bh=box
+    for lo,hi in RAIL_SPANS:
+        yield x+1,y+round(bh*lo),x+round(bw*.09),y+round(bh*hi)
+
+
+def _is_rail(pixels,edge=None):
+    if edge is None:edge=_frame_mask(pixels)
+    return edge.size and (float(edge.mean())>=.10 or muted_frame_edge(pixels))
+
+
+def _verified_rail(a,box,mask=None):
+    x,_,bw,_=box
+    if x<0 or x+bw>a.shape[1]:return False
+    for left,top,right,bottom in _rail_regions(box):
+        edge=None if mask is None else mask[top:bottom,left:right]
+        if _is_rail(a[top:bottom,left:right],edge):
+            return True
+    return False
+
+
+def _has_horizontal_detail(pixels):
+    """A flat capture or full-width horizontal stripes cannot show card edges."""
+    return pixels.shape[1]>1 and cv2.norm(pixels[:,1:],pixels[:,:-1],cv2.NORM_INF)>0
+
+
+def _detail_range(width, frames):
+    x, _, w, _ = frames[0]
+    right = frames[-1][0] + frames[-1][2]
+    return max(0, x-w//4), min(width, right+w//4)
+
+
+def _standard_scale(width, height):
+    scale = width / 1280
+    # At 4x and above Pillow also performs integer reduction in thumbnail().
+    if scale in (1.25, 1.5, 2, 2.5, 3) and height == 720*scale:
+        return scale
+    return None
+
+
+class OutsideCardSample(ValueError):
+    """A new layout or tooltip needs pixels outside the one-shot crop."""
+
+
+class CardSample:
+    """One native BGRX read. Keep coordinates in the game's full viewport."""
+    mode = 'RGB'
+
+    def __init__(self, size, origin, pixels):
+        self.size = size
+        self.width, self.height = size
+        self.left, self.top = origin
+        self.pixels = pixels
+
+    def crop(self, box):
+        x, y, right, bottom = box
+        x, right = x-self.left, right-self.left
+        y, bottom = y-self.top, bottom-self.top
+        if x < 0 or y < 0 or right > self.pixels.shape[1] or bottom > self.pixels.shape[0]:
+            raise OutsideCardSample(box)
+        # Decode BGRX straight from the requested row and keep the source pitch.
+        # A reversed NumPy channel view would materialize a second packed copy.
+        source = memoryview(self.pixels).cast('B')
+        pitch = self.pixels.strides[0]
+        offset = y*pitch + x*4
+        return Image.frombytes('RGB', (right-x, bottom-y), source[offset:], 'raw', 'BGRX', pitch)
+
+
+def capture_card_sample(capture, rect, count):
+    """Read rails, tooltip lines and optional live footers together, never mix ticks."""
+    l, t, r, b = rect
+    size = r-l, b-t
+    scale = _standard_scale(*size)
+    if scale is None or count not in SUPPORTED_COUNTS:
+        return None
+    boxes = viewport_frames(1280, 720, count)
+    frames = [tuple(round(v*scale) for v in box) for box in boxes]
+    left, right = _detail_range(size[0], frames)
+    top = int(next(_rail_regions(boxes[0]))[1]*scale) - 8
+    bottom = round(size[1]*.757) + 1
+    w, h = right-left, bottom-top
+    shot = capture.grab(dict(left=l+left, top=t+top, width=w, height=h))
+    raw = getattr(shot, 'raw', None)
+    if not isinstance(raw, (bytes, bytearray, memoryview)) or tuple(shot.size) != (w, h):
+        return None
+    if memoryview(raw).nbytes != w*h*4:
+        return None
+    return CardSample(size, (left, top), np.frombuffer(raw, np.uint8).reshape(h, w, 4))
+
+
+def _scaled_standard(image,count):
+    """Sample the same rails as the full RGB thumbnail, without a whole-frame copy."""
+    scale=_standard_scale(image.width, image.height)
+    if image.mode!='RGB' or scale is None:
+        return None
+    boxes=viewport_frames(1280,720,count)
+    detail=False
+    for box in boxes:
+        for region in _rail_regions(box):
+            left,top,right,bottom=region
+            source = image
+            bounds = tuple(v*scale for v in region)
+            if isinstance(image, CardSample):
+                # Bicubic needs two source radii on each side. Eight native
+                # pixels include rounding and the largest supported 3x scale.
+                x, y, end_x, end_y = map(int, bounds)
+                x -= 8
+                y -= 8
+                source = image.crop((x, y, end_x+8, end_y+8))
+                bounds = tuple(v-d for v,d in zip(bounds,(x,y,x,y)))
+            strip=source.resize((right-left,bottom-top),Image.Resampling.BICUBIC,box=bounds)
+            pixels=np.asarray(strip)
+            if _is_rail(pixels):
+                detail=detail or _has_horizontal_detail(pixels)
+                break
+        else:
+            return None
+    # A bright flash can flatten every sampled edge. Check the rest of the
+    # thumbnail on the ordinary path before rejecting a real glowing row.
+    if detail:
+        return [tuple(round(v*scale) for v in box) for box in boxes]
+    return None
+
+
+def _locate_boxes(a,expected_count,fixed_footers):
+    h,w=a.shape[:2]
+    # With a known count and fixed footers both contour outcomes prefer these
+    # exact boxes when every rail verifies. Test just those pixels first.
+    if fixed_footers and expected_count in SUPPORTED_COUNTS:
+        standard=viewport_frames(w,h,expected_count)
+        if all(_verified_rail(a,box) for box in standard):
+            return standard
+
+    mask=_frame_mask(a)
     gold=mask.astype(np.uint8)*255
     gold=cv2.morphologyEx(gold,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
     contours,_=cv2.findContours(gold,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
@@ -62,29 +200,18 @@ def locate(image,footprints=None,expected_count=None,footer_heights=None):
              and np.ptp(np.diff([box[0] for box in boxes]))<.025*w
              and abs((boxes[0][0]+boxes[-1][0]+boxes[-1][2])/2-w/2)<.04*w)
 
-    def verified(box):
-        x,y,bw,bh=box
-        if x<0 or x+bw>w:return False
-        columns=slice(x+1,x+round(bw*.09))
-        for lo,hi in RAIL_SPANS:
-            rows=slice(y+round(bh*lo),y+round(bh*hi))
-            edge=mask[rows,columns]
-            if edge.size and (float(edge.mean())>=.10 or muted_frame_edge(a[rows,columns])):
-                return True
-        return False
-
     if not aligned:
         # Animated prismatic glows sometimes connect the three contours. The
         # viewport geometry is only a proposal; real frame-edge pixels must agree.
         for count in counts:
             boxes=viewport_frames(w,h,count)
-            if all(verified(box) for box in boxes):break
+            if all(_verified_rail(a,box,mask) for box in boxes):break
         else:return None
-    elif footer_heights is not None:
+    elif fixed_footers:
         # A hover glow can enlarge one contour by tens of pixels. Prefer the
         # common viewport geometry when its rails independently verify.
         standard = viewport_frames(w,h,len(boxes))
-        if all(verified(expected) for expected in standard):
+        if all(_verified_rail(a,expected,mask) for expected in standard):
             boxes=standard
         else:
             # Aligned contours describe a single card row even when the
@@ -93,6 +220,24 @@ def locate(image,footprints=None,expected_count=None,footer_heights=None):
             width = round(float(np.median([box[2] for box in boxes])))
             height = round(float(np.median([box[3] for box in boxes])))
             boxes = [(x + round((bw - width) / 2), top, width, height) for x, _, bw, _ in boxes]
+    return boxes
+
+
+def locate(image,footprints=None,expected_count=None,footer_heights=None):
+    original=image.size
+    if footer_heights is not None and expected_count in SUPPORTED_COUNTS:
+        frames=_scaled_standard(image,expected_count)
+        if frames is not None:
+            return place_footers(frames,original,footer_heights)
+    if isinstance(image, CardSample):
+        # Unverified proposals must fall back to the original complete image.
+        return None
+    im=image.convert('RGB');im.thumbnail((1280,720))
+    a=np.asarray(im);h,w=a.shape[:2]
+    boxes=_locate_boxes(a,expected_count,footer_heights is not None)
+    if boxes is None:return None
+    if not _has_horizontal_detail(a[h//3:h//3+1]) and not _has_horizontal_detail(a):
+        return None
     sx,sy=original[0]/w,original[1]/h
     frames=[(round(x*sx),round(y*sy),round(bw*sx),round(bh*sy)) for x,y,bw,bh in boxes]
     if footer_heights is not None:
@@ -170,6 +315,13 @@ def place_footers(frames, frame_size, heights):
             'footerHeights': list(heights), 'evidence': 'offline-footer-heights'}
 
 
+def _bright_footer_pixels(native):
+    """Mark any channel above 70. Repeated candidate bands need a 0/1 mask."""
+    if native.dtype==np.uint8 and native.shape[2]==3:
+        return (cv2.inRange(native,(0,0,0),(70,70,70))==0).astype(np.uint8)
+    return (native.max(axis=2)>70).astype(np.uint8)
+
+
 def fit_live_footers(frame, layout, rows, style):
     """Fit an unreviewed card in the captured empty space beneath its native copy."""
     from card_presets import render
@@ -191,7 +343,7 @@ def fit_live_footers(frame, layout, rows, style):
         if left < 0 or top < pad or right > frame.width or bottom + pad > frame.height:
             return False
         native = np.asarray(frame.crop((left, top-pad, right, bottom+pad)))
-        bright = (native.max(axis=2) > 70).astype(np.uint8)
+        bright = _bright_footer_pixels(native)
         inset = round(width * .16)
         if not (visible_only or trim_bottom) and bright[:-pad, inset:width-inset].any():
             return False
@@ -319,9 +471,13 @@ def _uncovered_rail(rect, frame, occlusions, span):
 
 def _has_rail(grab):
     a=np.asarray(grab)[:,:,:3];b,g,r=[a[:,:,i] for i in range(3)]
-    pale=((r>135)&(g>105)&(b>55)&(r>b*np.float32(1.14))&(g>b*np.float32(1.05))) | ((a.min(axis=2)>125)&((a.max(axis=2)-a.min(axis=2))<105))
+    # The same channel extremes are used by both checks. Avoid six independent
+    # axis reductions on the strided BGRX surface for every negative probe.
+    low=np.minimum(np.minimum(r,g),b)
+    spread=np.maximum(np.maximum(r,g),b)-low
+    pale=((r>135)&(g>105)&(b>55)&(r>b*np.float32(1.14))&(g>b*np.float32(1.05))) | ((low>125)&(spread<105))
     columns=np.count_nonzero(pale.mean(axis=0)>=.70)
-    return columns>=max(2,round(a.shape[1]*.12)) or muted_frame_edge(a[:,:,::-1])
+    return columns>=max(2,round(a.shape[1]*.12)) or _muted_rail(r,g,b,low,spread)
 
 
 @lru_cache(maxsize=8)
@@ -339,15 +495,44 @@ def _reroll_edge_templates(width, height):
     return tuple(cv2.Sobel(template, cv2.CV_32F, 1, 0) for template in _reroll_templates(width, height))
 
 
-def _visible_reroll(sct, rect, frame):
-    """Use the native enabled/disabled reroll glyph below a fully covered rail."""
+def reroll_box(rect, frame):
     x,y,w,h=frame
     width,height=max(8,round(w*90/644)),max(5,round(h*36/1054))
     dx,dy=max(3,round(w*.015)),max(2,round(h*.007))
     cx=rect[0]+x+round(w*.513)
     cy=rect[1]+y+round(h*1.084)
-    box={'left':cx-width//2-dx,'top':cy-height//2-dy,'width':width+2*dx,'height':height+2*dy}
-    grab=cv2.cvtColor(np.asarray(sct.grab(box))[:,:,:3],cv2.COLOR_BGR2GRAY)
+    return {'left':cx-width//2-dx,'top':cy-height//2-dy,'width':width+2*dx,'height':height+2*dy}
+
+
+class ProbeStrip:
+    """Share one narrow, same-tick desktop read across adjacent HUD probes."""
+    def __init__(self, capture, boxes):
+        self.capture = capture
+        left = min(b['left'] for b in boxes)
+        top = min(b['top'] for b in boxes)
+        self.box = dict(left=left, top=top,
+                        width=max(b['left']+b['width'] for b in boxes)-left,
+                        height=max(b['top']+b['height'] for b in boxes)-top)
+        self.pixels = None
+
+    def grab(self, box):
+        x, y = box['left']-self.box['left'], box['top']-self.box['top']
+        w, h = box['width'], box['height']
+        if x < 0 or y < 0 or x+w > self.box['width'] or y+h > self.box['height']:
+            return self.capture.grab(box)
+        if self.pixels is None:
+            frame = np.asarray(self.capture.grab(self.box))
+            if frame.ndim != 3 or frame.shape[2] < 3 or frame.shape[:2] != (self.box['height'], self.box['width']):
+                raise ValueError('Incomplete HUD strip')
+            self.pixels = frame
+        return self.pixels[y:y+h, x:x+w]
+
+
+def _visible_reroll(sct, rect, frame):
+    """Use the native enabled/disabled reroll glyph below a fully covered rail."""
+    _,_,w,h=frame
+    width,height=max(8,round(w*90/644)),max(5,round(h*36/1054))
+    grab=cv2.cvtColor(np.asarray(sct.grab(reroll_box(rect,frame)))[:,:,:3],cv2.COLOR_BGR2GRAY)
     if any(cv2.matchTemplate(grab,template,cv2.TM_CCOEFF_NORMED).max()>=.82
            for template in _reroll_templates(width,height)):
         return True
@@ -358,12 +543,32 @@ def _visible_reroll(sct, rect, frame):
                for template in _reroll_edge_templates(width, height))
 
 
+def _first_rail_pair(sct,rect,frame):
+    """For an unconfirmed layout, read the two overlapping spans in one grab."""
+    from mss.exception import ScreenShotError
+    rails=[_uncovered_rail(rect,frame,(),span) for span in RAIL_SPANS]
+    if None in rails or rails[0]['top']+rails[0]['height']<rails[1]['top']:
+        return None
+    strip=ProbeStrip(sct,rails)
+    try:
+        top=strip.grab(rails[0])
+    except (ScreenShotError,ValueError):
+        return None  # Recheck the original narrow boxes before deciding.
+    return _has_rail(top) or _has_rail(strip.grab(rails[1]))
+
+
 def still_visible(sct,rect,layout,occlusions=(),retain=False):
     """Verify native frames outside assistant windows, even behind a detail popup."""
     frames=layout['frames']
     checked=0
     missing=[]
-    for frame in frames:
+    for index,frame in enumerate(frames):
+        if index==0 and not retain and not occlusions:
+            paired=_first_rail_pair(sct,rect,frame)
+            if paired is not None:
+                if not paired:return False
+                checked+=1
+                continue
         sampled=False
         for span in RAIL_SPANS:
             rail=_uncovered_rail(rect,frame,occlusions,span)
@@ -395,12 +600,12 @@ def detail_span(rgb, card_width):
     """Look for both gold edges enclosing the League tooltip's flat dark fill."""
     a=np.asarray(rgb,dtype=np.int16).reshape(-1,3)
     if a.shape[0]<card_width:return None
-    dark=np.max(np.abs(a[:,:3]-(8,12,16)),axis=1)<=4
+    r,g,b=a[:,0],a[:,1],a[:,2]
+    dark=(r>=4)&(r<=12)&(g>=8)&(g<=16)&(b>=12)&(b<=20)
     runs=np.flatnonzero(np.diff(np.r_[False,dark,False])).reshape(-1,2)
     margin=max(2,round(card_width*.009))
     runs=runs[runs[:,1]-runs[:,0]>=margin]
     if not len(runs):return None
-    r,g,b=a[:,0],a[:,1],a[:,2]
     gold=(r>=64)&(r<=205)&(g>=42)&(r>g*1.08)&(g>b*1.16)
     pad=margin+2
     lefts=[l for l,_ in runs if gold[max(0,l-pad):l].any()]
@@ -414,8 +619,7 @@ def detail_lane(size,frames,read_line):
     """A few horizontal scanlines suffice. All coordinates are viewport-local."""
     width,height=size
     x,y,w,h=frames[0]
-    right=frames[-1][0]+frames[-1][2]
-    left=max(0,x-w//4);right=min(width,right+w//4)
+    left,right=_detail_range(width,frames)
     def covered(yy):
         return detail_span(read_line(left,yy,right),w) is not None
     if not any(covered(y+round(h*f)) for f in (.82,.94,.70)):

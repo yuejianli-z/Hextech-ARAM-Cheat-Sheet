@@ -12,7 +12,11 @@ After a verified sync, recommendations drop unavailable augments and completed i
 
  [Player data](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [Sync history](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [Download checks](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
 
-Under **Assets**, select the versioned file, such as `HextechAssistant-0.1.88.exe`. The app uses Simplified Chinese Windows OCR. In game, set **Esc → Video → Window Mode → Borderless**.
+Under **Assets**, download just the versioned **.exe** and double-click it. You can also [download 0.1.94 directly](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.1.94/HextechAssistant-0.1.94.exe). **Code → Download ZIP** and **Source code** contain source files only.
+
+The app uses Simplified Chinese Windows OCR. In game, set **Esc → Video → Window Mode → Borderless**. [Troubleshoot launch errors, update checks and frame drops](docs/guide.en.md#updates-and-troubleshooting)
+
+Overlays appear only in **ARAM: Mayhem**, including custom games. They stay hidden in regular ARAM, Summoner’s Rift and Co-op vs. AI matches, and while the game mode is still unknown.
 
 ## First pick
 
@@ -56,7 +60,7 @@ The right column lists items in purchase order. Check marks show what you alread
 
 ## Playbook
 
-Hold **~** to see how the Augments, items and ability timing work together. Click the round icon on the right of the screen to pin the playbook.
+Hold `~` to see how the Augments, items and ability timing work together. Release it to hide the playbook. Click the round icon on the right to pin it, then press **Esc** to close it.
 
 ![Draven’s playbook with four builds, Augment win rates, items and gameplay tips](docs/images/playbook.png)
 

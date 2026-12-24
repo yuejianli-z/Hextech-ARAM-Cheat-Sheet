@@ -47,7 +47,7 @@ from live_advisor import ADVICE, STOP
 from win_overlay import (DraftWindow, Panel, choice_visibility_occlusions, find_game,
                          foreground, foreground_target, passive_choice_target, _window_pid, pump)
 from overlay_policy import DisplayPolicy, JsonTail, panel_scale
-from overlay_hotkey import GameHotkey, read_key
+from overlay_hotkey import PageHotkey
 from client_playbooks import champion_routes, personal_revision, DraftChoice
 from playbook_overlay import (GamePreferences, PlaybookHUD, ScoreboardProbe, guide_scene,
                               read_game_settings, scoreboard_visible, wait_tab_edge)
@@ -157,6 +157,56 @@ def monitor_of_game(mons):
 
 
 _UNBOUND = object()
+
+
+def _capture_rgb(shot):
+    """Decode MSS's native BGRX buffer directly, skipping its RGB staging copy."""
+    from PIL import Image
+    raw = getattr(shot, 'raw', None)
+    if isinstance(raw, (bytearray, bytes, memoryview)):
+        return Image.frombytes('RGB', shot.size, raw, 'raw', 'BGRX')
+    # Offline replay frames may only supply preconverted RGB pixels.
+    return Image.frombytes('RGB', shot.size, shot.rgb)
+
+
+def _read_card_layout(capture, rect, count, heights, rows, style, measure_live, retry=None):
+    """Use one partial read on verified geometry. Re-evaluate the whole scene on fallback."""
+    import choice_layout
+    l, t, r, b = rect
+    for partial in (True, False):
+        with METRICS.span('card_sample_capture' if partial else 'card_frame_capture'):
+            if partial:
+                frame = choice_layout.capture_card_sample(capture, rect, count)
+                if frame is None:
+                    continue
+            else:
+                frame = _capture_rgb(capture.grab(dict(left=l, top=t, width=r-l, height=b-t)))
+        try:
+            with METRICS.span('card_locate'):
+                layout = choice_layout.locate(frame, expected_count=count, footer_heights=heights)
+                if partial and layout is None:
+                    METRICS.count('card_sample_fallback')
+                    continue
+                frames = layout['frames'] if layout else choice_layout.viewport_frames(r-l, b-t, count)
+                lane = choice_layout.detail_lane(frame.size, frames,
+                    lambda x, y, right: frame.crop((x, y, right, y+1)))
+                if layout and measure_live:
+                    if lane:
+                        layout['needsFooterProbe'] = True
+                    else:
+                        if retry and retry['frames'] == frames:
+                            layout = retry
+                        layout = choice_layout.fit_live_footers(frame, layout, rows, style)
+                elif lane and layout is None:
+                    layout = dict(frames=frames, frameSize=list(frame.size), bands=None)
+                return layout, lane
+        except choice_layout.OutsideCardSample:
+            if not partial:
+                raise
+            METRICS.count('card_sample_fallback')
+        finally:
+            # Drop the cropped shot before a full retry or any bitmap uploads.
+            del frame
 
 
 def choice_exit_pixels(capture, rect, frames, pressed):
@@ -428,10 +478,7 @@ class Shower:
         mini=getattr(self,'comparison_panel',None)
         if getattr(p,'target_kind',None)=='game':
             try:
-                from PIL import Image
                 import choice_layout
-                l,t,r,b=p.target_rect
-                proposal=choice_layout.viewport_frames(r-l,b-t,count)
                 from card_presets import footer_height, official_cards, selected as card_style
                 style = card_style()
                 headliner = ev.get('headliner') or {}
@@ -474,25 +521,11 @@ class Shower:
                 elif not measure_live and geometry_key[0] and (layout := self.reroll_layout(geometry_key, p.target_rect, heights)):
                     METRICS.count('reroll_geometry_reused')
                 else:
-                    with METRICS.span('card_frame_capture'):
-                        grab = self.choice_capture().grab({'left':l,'top':t,'width':r-l,'height':b-t})
-                        frame = Image.frombytes('RGB', grab.size, grab.rgb)
-                    with METRICS.span('card_locate'):
-                        layout = choice_layout.locate(frame, expected_count=count, footer_heights=heights)
-                        if geometry_key[0] and layout and layout.get('footerHeights'):
-                            self.measured_choice = geometry_key, layout['frames']
-                        frames = layout['frames'] if layout else proposal
-                        self.choice_detail_lane=choice_layout.detail_lane(frame.size,frames,
-                            lambda x,y,right: frame.crop((x,y,right,y+1)))
-                        if layout and measure_live:
-                            if self.choice_detail_lane:
-                                layout['needsFooterProbe'] = True
-                            else:
-                                if measure_again and previous['frames'] == frames:
-                                    layout = previous  # Preserve per-card offsets and scale while probing the gaps.
-                                layout = choice_layout.fit_live_footers(frame, layout, rows, style)
-                        elif self.choice_detail_lane and layout is None:
-                            layout={'frames':proposal,'frameSize':list(frame.size),'bands':None}
+                    layout, self.choice_detail_lane = _read_card_layout(
+                        self.choice_capture(), p.target_rect, count, heights, rows, style,
+                        measure_live, previous if measure_again else None)
+                    if geometry_key[0] and layout and layout.get('footerHeights'):
+                        self.measured_choice = geometry_key, layout['frames']
                 self.choice_probe=layout
                 self.choice_layout_key = key
                 self.choice_redraw=False
@@ -655,8 +688,13 @@ class Shower:
         if getattr(self, 'draft_initial', None) is None:
             self.draft_initial = InitialDraftCards(log)
         cards = self.draft_initial
+        cards.note_focus(focused)
         choices = tuple(draft.get('initialChoices') or ())
-        if focused:
+        if draft.get('initialPreview') and (not focused or time.time() >= draft.get('initialPreviewUntil', 0)):
+            # No confirmed session yet. Never retain a speculative scan on focus loss.
+            cards.reset()
+            readings = None
+        elif focused:
             readings = cards.find(target, choices, self.choice_capture, now=now,
                                   read_titles=draft.get('readInitialTitles') is True)
         elif cards.scope == (target, tuple(sorted(choices))):
@@ -676,12 +714,12 @@ class Shower:
             if getattr(panel, 'initial_card_image', None) is not image or not panel.visible:
                 panel.inline_anchor = anchor
                 attached = panel.show_decoration(image)
+                cards.note_presented(attached)
                 panel.initial_card_image = image if attached else None
         elif self.draft_panel and self.draft_panel.desired:
             self.draft_panel.hide()
 
     def refresh_draft(self, *, force=False):
-        from PIL import Image
         from draft_attached import bench_can_attach, bench_leader, render_bench, render_rail
         from draft_bench_geometry import bench_slots
 
@@ -740,7 +778,7 @@ class Shower:
                 try:
                     shot = self.choice_capture().grab(
                         {'left':l,'top':t,'width':width,'height':max(1,round(height*.10))})
-                    strip = Image.frombytes('RGB',shot.size,shot.rgb)
+                    strip = _capture_rgb(shot)
                     measured = bench_slots(width,height,strip)
                     if measured and bench_can_attach(measured,height):
                         frames = measured
@@ -889,6 +927,9 @@ class Shower:
 
         old = self.draft_event
         previous, current = old.get('draft') or {}, state.get('draft') or {}
+        if previous.get('initialPreview') or current.get('initialPreview'):
+            self.hide_draft()
+            return False
         hero_changed = old.get('heroId') != state.get('heroId')
         if not hero_changed and previous == current:
             return True
@@ -1174,16 +1215,17 @@ def main():
     detector_path = os.path.join(os.path.dirname(ADVICE), 'slot-log.jsonl')
     detector_tail = JsonTail(detector_path)
     from runtime_paths import PROBE
-    hotkey_config = PROBE/'settings.json'
+    settings_path = PROBE/'settings.json'
     guide = PlaybookHUD(log)
+    reported_book_visit = 0
+    failed_book_visit = 0
     status_badge = GameStatusBadge()
     game_window = ScanWindow(find_game, _window_pid, passive_choice_target)
     draft_window = DraftWindow()
     settings = sh.settings
-    hotkey = GameHotkey(read_key(hotkey_config))
-    next_hotkey_check = 0
-    previous_page=GameHotkey('Ctrl+Alt+J',hotkey_id=0x4859)
-    next_page=GameHotkey('Ctrl+Alt+L',hotkey_id=0x485A)
+    next_settings_check = 0
+    previous_page = PageHotkey(-1)
+    next_page = PageHotkey(1)
     page_index=0
     page_context=None
     last_tab = False
@@ -1191,18 +1233,23 @@ def main():
     tab_visit = 0
     state_visit = 0
     last_state = None
-    manual_visit = 0
     now = time.time()
     state = tail_event(st_mod.STATES)
-    if state and now - (state.get('wall') or 0) < 15:
-        policy.update_state(state, state.get('wall') or now)
+    if policy.confirmed_kiwi(state, now):
+        policy.update_state(state, state['wall'])
         last_state = policy.state.get('state')
     # A restart may resume only a fresh visual snapshot and statistics for its page.
     last_observation = None
     for record in recent_records(detector_path):
-        if record.get('event') == 'choice_observation':
+        if record.get('event') == 'game_end':
+            last_observation = None
+            if (policy.state.get('state') in ('in_game','death')
+                    and isinstance(record.get('t'), (int, float)) and record['t'] >= policy.state_at):
+                policy.update_state({}, now)
+        elif record.get('event') == 'choice_observation':
             last_observation = record
-    if last_observation:
+    if (last_observation and last_observation.get('gameMode') == 'KIWI'
+            and policy.state.get('state') in ('in_game','death')):
         policy.observe_choice(last_observation)
         if policy.offer_id and now-policy.window_at <= policy.OBSERVATION_TTL:
             for event in recent_records(ADVICE):
@@ -1212,12 +1259,14 @@ def main():
     from choice_layout import LayoutRetry
     from data_snapshot import revision as data_revision,period_revision,resolve
     layout_retry=LayoutRetry()
-    hotkey_logged = False
     mode_allowed, next_mode_check = ok, 0
     glow_deadline = None
 
     def sync_observations():
         for observation in detector_tail.read():
+            if observation.get('event') == 'game_end' or observation.get('gameMode') not in (None, 'KIWI'):
+                withdraw_mode(time.time())
+                return
             was_gap = policy.choice_detection_gap
             invalidated = policy.observe_choice(observation)
             recovered = (was_gap and not policy.choice_detection_gap and not invalidated
@@ -1248,47 +1297,104 @@ def main():
         sh.choice_glow.suspend_detection()
         return sh.choice_glow.detection_pause_at is not None
 
+    def withdraw_mode(now):
+        nonlocal last_signature, previously_focused, last_tab, page_context, last_state
+        nonlocal scoreboard, draft_window
+        if not policy.state:
+            return
+        policy.clear_choice(now)
+        policy.update_state({}, now)
+        sh.hide()  # Includes the secondary draft and loading panels, glow and audio.
+        sh.draft_choice = None
+        game_window.clear()
+        draft_window = DraftWindow()
+        guide.identity = None
+        guide.shop_anchor = guide.probe = guide.shop_tooltip = None
+        guide.next_probe = 0
+        guide.book.poll(guide, False, None, False)
+        guide.invalidate_tab()
+        guide.hide()
+        status_badge.set_route(None)
+        status_badge.update(None, policy, now, False)
+        previous_page.sync(False)
+        next_page.sync(False)
+        scoreboard = ScoreboardProbe()
+        last_signature = page_context = last_state = None
+        previously_focused = last_tab = False
+
+    def sync_mode():
+        nonlocal state_visit, last_state
+        events = state_tail.read()
+        now = time.time()
+        if policy.state and not policy.confirmed_kiwi(policy.state, now):
+            withdraw_mode(now)
+        for event in events:
+            if not policy.confirmed_kiwi(event, now):
+                withdraw_mode(now)
+                continue
+            if (policy.state.get('state') in ('in_game', 'death')
+                    and event['state'] not in ('in_game', 'death')):
+                withdraw_mode(now)
+            previous_pending = bool((policy.state.get('draft') or {}).get('initialSelectionPending'))
+            policy.update_state(event, event['wall'])
+            if (not previous_pending and policy.state.get('state') == 'champ_select'
+                    and (policy.state.get('draft') or {}).get('initialSelectionPending')):
+                source = '日志' if policy.state.get('source') == 'client-log-champ-select' else '接口'
+                log(f'初选卡 收到候选阶段 时间={time.time():.3f} 来源={source}')
+            if sh.draft_choice:
+                sh.draft_choice = sh.draft_choice.advance(event, now, policy.STATE_TTL)
+            state_kind = policy.state.get('state')
+            if state_kind != last_state:
+                if {state_kind, last_state} != {'loading', 'waiting'}:
+                    state_visit += 1
+                if last_state == 'champ_select' and sh.mode == 'draft':
+                    sh.hide()
+                last_state = state_kind
+        return bool(events)
+
     try:
         while not os.path.exists(STOP):
             tick_started = time.monotonic()
-            sync_observations()
+            sh.choice_glow.trim_idle(tick_started)
+            sync_mode()
+            live_match = policy.state.get('state') in ('in_game', 'death')
+            if live_match:
+                sync_observations()
+            else:
+                detector_tail.read()
             if sh.panel is not None and sh.panel.disabled:
                 log('面板显示自检失败，退出等待托管恢复')
                 break
             now = time.time()
-            if now >= next_hotkey_check:
-                next_hotkey_check = now + 1
-                configured = read_key(hotkey_config)
-                settings = sh.settings = read_game_settings(hotkey_config)
+            if now >= next_settings_check:
+                next_settings_check = now + 1
+                settings = sh.settings = read_game_settings(settings_path)
                 guide.apply_settings(settings)
                 if not settings.loading_stats_enabled and sh.loading_event:
                     sh.clear_loading()
-                if configured != hotkey.label:
-                    hotkey.close()
-                    hotkey = GameHotkey(configured)
-                    hotkey_logged = False
-                    policy.revision += 1
             for event in advice_tail.read():
+                if not live_match or not policy.state:
+                    continue
+                if event.get('event') not in ('game_end', 'headliner') and not policy.native_tracking:
+                    # The advisor may finish between our detector and advice reads.
+                    # Never let a late reply create its own unobserved first hand.
+                    sync_observations()
+                    if not policy.state or not policy.native_tracking:
+                        continue
                 previous_pick = policy.pick
                 policy.advice(event, now)
                 if previous_pick is not None and policy.pick is None and sh.mode == 'pick':
                     sh.hide()
                     guide.hide()
                 if event.get('event') == 'game_end':
-                    guide.identity = None
-                    sh.draft_choice = None
                     status_badge.ended_at = now
-            for event in state_tail.read():
-                policy.update_state(event, now)
-                if sh.draft_choice:
-                    sh.draft_choice = sh.draft_choice.advance(event, now, policy.STATE_TTL)
-                state_kind = policy.state.get('state')
-                if state_kind != last_state:
-                    if {state_kind, last_state} != {'loading', 'waiting'}:
-                        state_visit += 1
-                    if last_state == 'champ_select' and sh.mode == 'draft':
-                        sh.hide()
-                    last_state = state_kind
+                    withdraw_mode(now)
+            if not policy.state:
+                # Drain advisories while disabled. Neither an old card nor a
+                # foreground game window authorizes an overlay.
+                pump(.02)
+                time.sleep(.06)
+                continue
             front = foreground_target()
             in_match = policy.state.get('state') in ('loading', 'in_game', 'death')
             if policy.state.get('state') == 'champ_select' and now-policy.state_at <= policy.STATE_TTL:
@@ -1298,6 +1404,10 @@ def main():
                           else game_window.resolve(front, tick_started))
             sh.frame_target = target
             focused = bool(target and target == front)
+            if (not focused and getattr(sh, 'draft_initial', None)
+                    and policy.state.get('state') == 'champ_select'
+                    and (policy.state.get('draft') or {}).get('initialSelectionPending')):
+                sh.draft_initial.note_focus(False)
             if not focused or not settings.card_hover_blue_edge:
                 sh.choice_hover.hide()
             focus_returned = focused and not previously_focused
@@ -1311,8 +1421,14 @@ def main():
                           and policy.state.get('state') in ('in_game', 'death')
                           and policy.state.get('gameMode') == 'KIWI'
                           and now-policy.state_at <= policy.STATE_TTL)
-            tab_down = scoreboard.poll(target, live_route and focused and settings.tab_strip_enabled
-                                       and not policy.suppressed, held_tab, sh.choice_capture, tick_started)
+            check_board = live_route and focused and settings.tab_strip_enabled and not policy.suppressed
+            hud_capture = sh.choice_capture
+            if (check_board and not held_tab and tick_started >= scoreboard.next_check
+                    and settings.shop_panel_enabled and now >= guide.next_probe
+                    and not guide.shop_anchor and not policy.pick and not policy.manual
+                    and guide.progress.routes):
+                hud_capture = scoreboard.joint_capture(sh.choice_capture, target[1])
+            tab_down = scoreboard.poll(target, check_board, held_tab, hud_capture, tick_started)
             tab_detected = time.monotonic() if tab_down and not last_tab else None
             sh.tick_choice_press(target, None if tab_down else key_state, tick_started)
             if not focused or tab_down:
@@ -1325,9 +1441,10 @@ def main():
             status_badge.set_route(guide.status_route() if live_route else None)
             status_badge.update(target, policy, now, mode_allowed, focused=focused,
                                 progress=guide.progress if live_route and not tab_down and not policy.pick else None)
+            manual_ready = bool(live_route and focused and guide.progress.routes)
             book_open = guide.book.poll(
-                guide, live_route and focused and not policy.suppressed, key_state, tab_down,
-                status_badge.take_book_click(), tab_switch=settings.tab_strip_enabled)
+                guide, manual_ready, key_state, tab_down, status_badge.take_book_click(),
+                tab_switch=settings.tab_strip_enabled and not policy.suppressed)
             if hold_detection_gap(target, focused, tab_down or book_open, now):
                 last_signature = None
                 time.sleep(.04)
@@ -1338,36 +1455,18 @@ def main():
                     guide.panel.tick(allow_background=not focused)
                 p = sh.panel_for()
             if focused and not tab_down:
-                registered = hotkey.sync(True, p.hwnd)
-                paging=(sh.mode=='strategy' or
-                        (sh.mode=='draft' and settings.draft_team_enabled
-                         and draft_page_count(policy.state.get('draft') or {})>1))
+                paging = (sh.mode == 'draft' and settings.draft_team_enabled
+                          and draft_page_count(policy.state.get('draft') or {}) > 1)
                 previous_page.sync(paging,p.hwnd)
                 next_page.sync(paging,p.hwnd)
-                if not hotkey_logged:
-                    log('玩法快捷键 '+hotkey.label+(' 已就绪' if registered else ' 被占用，未抢占'))
-                    hotkey_logged = True
-                if hotkey.pressed(p.take_hotkey(),active=True):
-                    guide.book.close()
-                    book_open = False
-                    if policy.manual:
-                        policy.manual=False;policy.suppressed=True
-                    else:
-                        policy.manual=True;policy.suppressed=False
-                        manual_visit+=1
-                    policy.revision += 1
-                    log('快捷键已接收 -> '+('展开' if policy.manual else '收起'))
                 step=p.take_navigation()
                 if step and paging:
                     page_index+=step
                     policy.revision+=1
             else:
-                hotkey.sync(False)
                 previous_page.sync(False)
                 next_page.sync(False)
-                hotkey_logged = False
                 if tab_down:
-                    p.take_hotkey()
                     p.take_navigation()
                 else:
                     last_tab = False
@@ -1426,7 +1525,7 @@ def main():
             if mode != 'champ_select' and sh.draft_event:
                 sh.hide_draft()
             if (live_route and focused and mode is None and not tab_down and not book_open and not current_pick
-                    and not policy.suppressed and guide.detect_shop(p, policy.state, sh.choice_capture, now)):
+                    and not policy.suppressed and guide.detect_shop(p, policy.state, hud_capture, now)):
                 scene = 'shop'
             if not scene:
                 guide.hide()
@@ -1444,11 +1543,18 @@ def main():
                     if scene == 'tab' and tab_detected is not None:
                         METRICS.record('tab_detected_to_shown', time.monotonic() - tab_detected)
                         log(f'计分板推荐已显示：英雄={policy.state.get("heroId")} 触发={"Tab" if held_tab else "计分板画面"}')
-                    if tab_ready:
-                        wait_tab_edge(.04, key_state, held_tab)
+                    if scene == 'book' and reported_book_visit != visit:
+                        reported_book_visit = visit
+                        log(f'玩法手册已显示：英雄={policy.state.get("heroId")} 入口={"圆标" if guide.book.pinned else "按住"}')
+                    if manual_ready:
+                        wait_tab_edge(.04, key_state, held_tab, book_down=guide.book.key_down, check_tab=tab_ready)
                     else:
                         time.sleep(.04)
                     continue
+                if scene == 'book' and failed_book_visit != visit and (guide.book.held or guide.book.pinned):
+                    failed_book_visit = visit
+                    log(f'玩法手册未显示：英雄={policy.state.get("heroId")} 前台={foreground()==target[0]} '
+                        f'面板停用={bool(guide.panel and guide.panel.disabled)}')
                 if scene == 'tab' and tab_detected is not None:
                     log(f'计分板推荐未贴出：英雄={policy.state.get("heroId")} 前台={foreground()==target[0]} '
                         f'面板停用={bool(guide.panel and guide.panel.disabled)}')
@@ -1475,15 +1581,17 @@ def main():
                 if sh.mode: sh.hide()
                 last_signature = None
                 delay = .04 if current_pick else .12
-                if tab_ready:
-                    if not current_pick and not tab_down and HEAVY_WORK.allow():
+                if manual_ready:
+                    if guide.book.deferred and not tab_down:
+                        delay = .010
+                    elif tab_ready and not current_pick and not tab_down and HEAVY_WORK.allow():
                         guide.prime_tab(p)
-                    wait_tab_edge(delay, key_state, held_tab)
+                    wait_tab_edge(delay, key_state, held_tab, book_down=guide.book.key_down, check_tab=tab_ready)
                 else:
                     time.sleep(delay)
                 continue
             hero_id = policy.state.get('heroId')
-            module_visit=policy.epoch if mode in ('pick','recognizing') else manual_visit if mode=='strategy' else state_visit
+            module_visit=policy.epoch if mode in ('pick','recognizing') else state_visit
             phase='pick' if mode in ('pick','recognizing') else mode
             sh.visit=(target[0],None if mode in ('loading','champ_select') else hero_id,phase,module_visit)
             update_file = os.path.join(st_mod.UPDATES, str(hero_id)+'.json')
@@ -1508,7 +1616,6 @@ def main():
                         'hero':policy.state.get('hero'),'slots':policy.window_slots,
                         'winrate':st_mod.winrate_for(hero_id),'recognizing':True})
                     event['headliner']=policy.headliner
-                    event['hotkeyLabel'] = hotkey.label
                     event['showCardChampionPortrait'] = (settings.champion_portrait_on_cards and hero_id is not None
                                                          and event.get('heroId') == hero_id)
                     if mode=='recognizing' and policy.window_slots and not any(policy.window_slots):
@@ -1523,7 +1630,6 @@ def main():
                 else:
                     event = st_mod.build_strategy_event(policy.state)
                     event['headliner']=policy.headliner
-                    event['hotkeyLabel'] = hotkey.label
                     event['pageIndex']=page_index
                     if mode == 'strategy' and policy.pick is not None:
                         event['currentChoices'] = view_offer
@@ -1549,9 +1655,14 @@ def main():
             else:
                 guide.hide()
             if mode == 'pick':
+                # Recheck after a potentially slow layout before any sound or glow.
+                if sync_mode() or not policy.state:
+                    continue
                 # Capturing/placing a footer can outlast a reroll. Revoke the
                 # previous choice before sending the first rim to the compositor.
                 sync_observations()
+                if not policy.state:
+                    continue
                 if sh.choice_glow.detection_pause_at is not None:
                     still_focused = foreground_target() == target
                     tab_now = bool(still_focused and ctypes.windll.user32.GetAsyncKeyState(0x09) & 0x8000)
@@ -1631,7 +1742,6 @@ def main():
     finally:
         status_badge.close()
         guide.close()
-        hotkey.close()
         previous_page.close()
         next_page.close()
         sh.hide()

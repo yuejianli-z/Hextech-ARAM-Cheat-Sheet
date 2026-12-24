@@ -96,6 +96,7 @@ class ChoiceOfferVisit:
 
     def cancel_pending(self):
         self.first_read = None
+        self.reroll_probe = None
         self.pending_signature = self.pending_observation = None
         self.pending_since = self.pending_last = self.pending_gap_at = None
         self.pending_blank_at = None
@@ -107,6 +108,8 @@ class ChoiceOfferVisit:
 
     def note_observation(self, state, offer_id, slots, stamp):
         """Pause an unconfirmed candidate on brief OCR gaps; never infer evidence from time alone."""
+        probe, self.reroll_probe = self.reroll_probe, None
+        interrupted = self.interrupted_opening
         self._update_pending(state, offer_id, slots, stamp)
         # A slow footer or stats lookup may finish after the second capture.
         # Record the first read *after* revoking any contradictory candidate.
@@ -114,10 +117,22 @@ class ChoiceOfferVisit:
                 and all(len(slot) == 1 and slot[0] for slot in slots)
                 and (self.evidence_floor is None or stamp > self.evidence_floor)):
             key = offer_id, tuple(tuple(slot) for slot in slots)
+            if probe and probe[0] == stamp and probe[1][0] == key:
+                # The same screenshot's final OCR verified the new hand.
+                # Retain its *earlier* independent read, never count the
+                # provisional gap as a capture or forgive a previous gap.
+                self.first_read, self.interrupted_opening = probe[1:]
             if (self.first_read is None or self.first_read[0] != key
                     or stamp-self.first_read[1] > self.MAX_EVIDENCE_GAP):
                 self.first_read = key, stamp
         else:
+            if (state == 'OPEN' and self.first_read and self.observation
+                    and offer_id == self.observation[0] == self.first_read[0][0]
+                    and len(slots) == len(self.observation[1]) == len(self.first_read[0][1])
+                    and sum(not slot for slot in slots) == 1
+                    and all((tuple(slot) == new == old if slot else new != old)
+                            for slot,new,old in zip(slots,self.first_read[0][1],self.observation[1]))):
+                self.reroll_probe = stamp, self.first_read, interrupted
             self.first_read = None
 
     def _update_pending(self, state, offer_id, slots, stamp):
@@ -448,6 +463,28 @@ class DisplayPolicy:
         return self.offer_changed_at is not None and (
             not isinstance(captured, (int, float)) or captured < self.offer_changed_at)
 
+    @classmethod
+    def confirmed_kiwi(cls, event, now):
+        """Only the state worker can authorize a mode. Reading an old row does not renew it."""
+        if not isinstance(event, dict) or event.get('gameMode') != 'KIWI':
+            return False
+        stamp = event.get('wall')
+        return (event.get('state') in ('champ_select', 'loading', 'waiting', 'in_game', 'death')
+                and type(stamp) in (float, int) and now-cls.STATE_TTL <= stamp <= now+.001)
+
+    def clear_choice(self, now):
+        self.recommendation_visit.retire()
+        self.choice_detection_gap = self.choice_evidence_complete = False
+        self.choice_partial_at = self.choice_blank_at = self.appearance_at = None
+        self.headliner = self.pick = self.close_at = None
+        self.pick_at = 0
+        self.manual = False
+        self.window = self.offer_changed_at = None
+        self.window_slots = []
+        self.offer_id = self.choice_kind = None
+        if self.native_tracking:
+            self.window_at = max(self.window_at, now)
+
     def update_state(self, event, now):
         old = self.state
         state = event.get('state')
@@ -458,18 +495,7 @@ class DisplayPolicy:
                       and current_t < previous_t-10)
         current_window = self.window == 'OPEN' and now-self.window_at <= self.STATE_TTL
         if (state == 'offline' and not current_window) or new_game or reset_time:
-            self.recommendation_visit.retire()
-            self.choice_detection_gap = False
-            self.choice_partial_at = None
-            self.choice_blank_at = None
-            self.headliner=None
-            self.pick = None
-            self.manual = False
-            self.window = None
-            self.offer_changed_at = None
-            self.offer_id = self.choice_kind = None
-            if self.native_tracking:
-                self.window_at = max(self.window_at, now)
+            self.clear_choice(now)
         self.state, self.state_at = event, now
         if state != old.get('state'):self.suppressed=False
         if ((state, event.get('heroId')) != (old.get('state'), old.get('heroId'))

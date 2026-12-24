@@ -15,14 +15,104 @@ def raster(result):
 
 
 class TierAdaptation(unittest.TestCase):
+    def test_unshared_reader_retrieves_same_sample_after_releasing_rgb(self):
+        light.release_entry_cache(anchors=True)
+        self.addCleanup(light.release_entry_cache, anchors=True)
+        for signal in light.CLIPS:
+            sample=light.ENTRY_START[signal]+2
+            kwargs=dict(tier='gold',extend=True,protect=False,shared=False)
+            first,p=raster(light.render(260,427,signal,sample,**kwargs))
+            second,q=raster(light.render(260,427,signal,sample,**kwargs))
+            np.testing.assert_array_equal(first,second)
+            self.assertEqual(p,q)
+            self.assertIsNone(light._film(*light.CLIPS[signal],'gold').pixels)
+        self.assertEqual(light._source.cache_info().currsize,0)
+
+    def test_parallel_slots_share_entry_pixels_but_keep_bounds_and_tail_phase(self):
+        light.release_entry_cache(anchors=True)
+        self.addCleanup(light.release_entry_cache, anchors=True)
+        kwargs=dict(tier='prismatic',extend=True,protect=False,shared=True)
+        args=(320,528,'win',79)
+        first,p=raster(light.render(*args,slot=0,**kwargs))
+        second,q=raster(light.render(*args,slot=1,**kwargs))
+        self.assertTrue(np.shares_memory(first,second))
+        self.assertEqual(p,q)
+        clipped,origin=raster(light.render(*args,slot=2,bounds=(0,0,320,528),**kwargs))
+        self.assertEqual(origin,(0,0))
+        x,y=p
+        np.testing.assert_array_equal(clipped,first[-y:528-y,-x:320-x])
+        tail_a,_=raster(light.render(320,528,'win',143,slot=0,**kwargs))
+        tail_b,_=raster(light.render(320,528,'win',143,slot=1,**kwargs))
+        self.assertFalse(np.array_equal(tail_a,tail_b))
+        # Clearing a stale reader must not invalidate in-flight ctypes uploads.
+        light.release_entry_cache(anchors=True)
+        self.assertTrue(first.any())
+        np.testing.assert_array_equal(first,second)
+
+    def test_precise_idle_release_with_reopen_and_no_repeated_jobs(self):
+        from choice_glow_hud import ChoiceLights
+        light.release_entry_cache(anchors=True)
+        self.addCleanup(light.release_entry_cache, anchors=True)
+        hud=ChoiceLights(self.fail)
+        self.addCleanup(hud.close)
+        rows=[(0,1,'silver','win'),(1,2,'silver','route'),(2,3,'silver','route')]
+        hud.prewarm(rows)
+        hud.warmer.submit(lambda:None).result(timeout=5)
+        self.assertEqual([g.shared_source for g in hud.slots[:3]],[False,True,True])
+        self.assertEqual(light._film.cache_info().currsize,2)
+        hud.hide()
+        due=hud.trim_at
+        hud.trim_idle(due-.01)
+        hud.prewarm(rows)
+        hud.trim_idle(due+1)
+        self.assertEqual(light._film.cache_info().currsize,2)
+        hud.hide()
+        due=hud.trim_at
+        hud.trim_idle(due+.01)
+        hud.warmer.submit(lambda:None).result(timeout=5)
+        for cache in (light._film,light._source,light._anchor):
+            self.assertEqual(cache.cache_info().currsize,0)
+        self.assertFalse(hud.warmed)
+        hud.hide()
+        self.assertIsNone(hud.trim_at)
+        hud.prewarm(rows)
+        hud.warmer.submit(lambda:None).result(timeout=5)
+        self.assertEqual(light._film.cache_info().currsize,2)
+        # Hold the first decoder lock until the next prewarm has cancelled the
+        # previous visit's trim. A live decoder must survive this race.
+        reader=light._film(*light.CLIPS['route'],'silver')
+        with next(iter(light._locks.values())):
+            hud.hide()
+            hud.trim_idle(hud.trim_at+.01)
+            cancel=hud.trim_cancel
+            hud.prewarm(rows)
+            self.assertTrue(cancel.is_set())
+        hud.warmer.submit(lambda:None).result(timeout=5)
+        self.assertIs(reader,light._film(*light.CLIPS['route'],'silver'))
+
     def test_only_reviewed_entry_and_particle_layers_are_used(self):
         from pathlib import Path
         from hashlib import sha256
         import json
-        assets = json.loads(Path(__file__).with_name("light-files.json").read_bytes())
-        self.assertEqual(len(assets), 14)
+        root = Path(__file__).resolve().parents[4]
+        source = root/'desktop-resources/choice-fx'
+        read = lambda p: json.loads((source/p).read_bytes())
+        meta = read('linked/rim-source.json')
+        star = meta['starTexture']
+        self.assertEqual(star['alphaSha256'], '643dc43f2eecc389c3c0b2f02aa2645cd50130e06ed4fe6144b844e1657b8bc2')
+        self.assertEqual(star['size'], [256,256])
+        self.assertEqual(meta['generatorSha256'], sha256((root/'build_choice_rims.mjs').read_bytes()).hexdigest())
+        self.assertEqual(star['sha256'], sha256((root/star['file']).read_bytes()).hexdigest())
+        tiers = meta['tiers']
+        self.assertEqual([tiers[t]['starSource'] for t in light.TIERS], ['gold','gold','prismatic'])
+        assets = read('linked/entry-source.json')
+        self.assertEqual(len(assets),9)
+        for tier in light.TIERS:
+            assets[f'rim-{tier}.webm'] = tiers[tier]['sha256']
+        assets['rune-glints.z'] = meta['ring']['sha256']
         for filename, digest in assets.items():
-            self.assertEqual(sha256((light.FX / filename).read_bytes()).hexdigest(), digest, filename)
+            self.assertEqual(sha256((light.FX/'linked'/filename).read_bytes()).hexdigest(),digest,filename)
+        self.assertEqual(sha256((light.FX/'hover-blue.png').read_bytes()).hexdigest(),read('hover-blue.json')['sha256'])
 
     def test_ekko_silver_reroll_enters_stage_then_reaches_first_live_sample(self):
         from choice_glow_hud import recommendations, _entry_effect

@@ -128,6 +128,7 @@ class ChoiceGlow:
         self.tail_cycle = self.tail_cycle_future = None
         self.tail_next = None
         self.slot = 0
+        self.shared_source = True
         self.tail_cancel = None
         self.tail_cycle_started = False
         self.key = self.drawn = None
@@ -274,18 +275,20 @@ class ChoiceGlow:
         rw = owner.target_rect[2]-owner.target_rect[0]
         rh = owner.target_rect[3]-owner.target_rect[1]
         bounds = (-x,-y,rw-x,rh-y)
-        if not animate and self.tail_image is None:
+        # A running rim needs no separate 4K copy of sample zero. If its
+        # reader fails, restore the static anchor on the same serial worker.
+        if (not animate or self.tail_cycle_started) and self.tail_image is None and self.tail_cycle is None:
             if not self.buffer:
                 task = self.worker.submit(square.render_tail,w,h,effect,bounds=bounds,tier=tier,slot=self.slot)
                 self.buffer.append((identity,None,task))
             if self.buffer[0][2].done():
                 self.tail_image = self.buffer.popleft()[2].result()
-        if self.tail_image is not None:
+        if self.tail_image is not None or self.tail_cycle is not None:
             self._show_square_tail(owner,identity,x,y,w,h,count,effect,now,tier)
             self.playing = False
             return False
         self.playing = True
-        if not animate:
+        if not animate or self.tail_cycle_started:
             return False
         # Never advance before the compositor accepts the initial frame. After
         # an OCR/layout pause first restore the exact sample that was visible.
@@ -327,6 +330,9 @@ class ChoiceGlow:
                 self._show_square_tail(owner,identity,x,y,w,h,count,effect,now,tier)
                 self.playing = False
                 return False
+            # The panel owns the uploaded DIB. Drop both references before
+            # submitting its replacement, keeping the two-frame lookahead.
+            del task,pixels
         # At 4K each full frame is ~9 MiB. Limit in-flight work to two
         # frames there and three at smaller sizes. One decoder per slot.
         ahead = 2 if w*h > 400000 else 3
@@ -334,7 +340,7 @@ class ChoiceGlow:
                       previous if self.drawn is None else self.entry_frame+1)
         while len(self.buffer)<ahead and next_index<count:
             task = self.worker.submit(square.render,w,h,effect,next_index,protect=False,
-                                      bounds=bounds,extend=True,tier=tier,slot=self.slot)
+                                      bounds=bounds,extend=True,tier=tier,slot=self.slot,shared=self.shared_source)
             self.buffer.append((identity,next_index,task))
             next_index += 1
         return self.drawn is not None
@@ -342,13 +348,16 @@ class ChoiceGlow:
     def _show_square_tail(self, owner, identity, x, y, w, h, count, effect, now, tier):
         # The last entry image is also idle sample 0. Stream on the existing
         # serial worker, never decoding on the window thread or caching a loop.
+        # Large projected rims cost ~3.7 MiB each at 4K. The reader can
+        # reproduce the same sample on the normal five-second wrap.
+        large = w*h > 400000
         if self.animate and not self.tail_cycle_started:
             rw = owner.target_rect[2]-owner.target_rect[0]
             rh = owner.target_rect[3]-owner.target_rect[1]
             self.tail_cancel = Event()
             self.tail_cycle_future = self.worker.submit(
                 square.render_tail_cycle,w,h,effect,bounds=(-x,-y,rw-x,rh-y),tier=tier,
-                cancel_event=self.tail_cancel,initial=self.tail_image,slot=self.slot)
+                cancel_event=self.tail_cancel,initial=None if large else self.tail_image,slot=self.slot)
             self.tail_cycle_started = True
         if self.drawn == (identity,count-1):
             self.drawn = (identity,None)
@@ -363,6 +372,8 @@ class ChoiceGlow:
                 self.log('选卡持续光准备失败：'+str(error))
             self.tail_cycle_future = None
         if self.tail_cycle is not None:
+            if large and self.drawn == (identity,None):
+                self.tail_image = None
             steps = square.tail_step(now-self.tail_began)
             if self.tail_next is not None:
                 due,task = self.tail_next
@@ -483,17 +494,39 @@ class ChoiceLights:
         self.layout_pause_at = None
         self.warmer = None
         self.warmed = set()
+        self.anchor_cached = False
+        self.entry_cached = False
+        self.trim_at = None
+        self.trim_cancel = None
+
+    def _cancel_trim(self):
+        if self.trim_cancel is not None:
+            self.trim_cancel.set()
+            self.trim_cancel = None
+
+    def _trim_cache(self, anchors=False):
+        self._cancel_trim()
+        if self.warmer is None:
+            self.warmer = ThreadPoolExecutor(max_workers=1,thread_name_prefix='choice-prewarm')
+        self.trim_cancel = Event()
+        self.warmer.submit(square.release_entry_cache,anchors=anchors,cancelled=self.trim_cancel)
 
     def prewarm(self, choices):
         """Only warm the style/tier pairs seen in this match, never all variants."""
-        for slot,_,tier,signal in choices:
-            pair = _entry_effect(signal,square.DEFAULT_STYLE), tier, slot
+        pairs = [(_entry_effect(signal,square.DEFAULT_STYLE),tier,slot) for slot,_,tier,signal in choices]
+        if pairs:
+            self.trim_at = None
+        for pair in pairs:
+            shared = any(other != pair and other[:2] == pair[:2] for other in pairs)
+            self.slots[pair[2]].shared_source = shared
             if pair in self.warmed:
                 continue
+            self._cancel_trim()
             if self.warmer is None:
                 self.warmer = ThreadPoolExecutor(max_workers=1,thread_name_prefix='choice-prewarm')
             self.warmed.add(pair)
-            self.warmer.submit(square.prewarm,*pair)
+            self.entry_cached = True
+            self.warmer.submit(square.prewarm,*pair,shared=shared)
 
     def wait_first(self, timeout):
         """Wake the UI as soon as one initial frame is ready, at most one tick."""
@@ -518,6 +551,13 @@ class ChoiceLights:
         active = {item[0]:item for item in choices}
         now = time.monotonic()
         fixed = style == square.DEFAULT_STYLE
+        if fixed and choices:
+            self.trim_at = None
+            # Static-only visits load native anchors but never call prewarm.
+            # Give them the same short recovery window and one idle trim.
+            if interactive and effect_mode != 'off' and not self.warmed:
+                self._cancel_trim()
+                self.anchor_cached = True
         instant = effect_mode in ('static', 'off')
         sound = sound and volume > 0
         if volume != self.volume:
@@ -604,6 +644,10 @@ class ChoiceLights:
             self.audio.stop()
         else:
             self.audio.collect()
+        if fixed and self.entry_items:
+            # A new visit may reach a render worker before its prewarm job.
+            # Cancel any previous visit's trim before handing out new work.
+            self._cancel_trim()
         for i, glow in enumerate(self.slots):
             item = active.get(i)
             if not item:
@@ -641,6 +685,14 @@ class ChoiceLights:
                 if fixed:
                     self.log(f'推荐音效请求：位置={i + 1} 卡={item[1]} 文件={filename}')
                 self.audio.play(FX / 'audio' / filename, volume=volume)
+        # Once all admitted entries have settled, the animated rims own their
+        # own streams. Keep the anchors for same-hand recovery, not the movies.
+        if fixed and self.warmed and self.entry_items:
+            self.entry_cached = True
+        if (fixed and self.entry_cached and not self.entry_items and not self.pending_initial_entry
+                and not any(glow.playing for glow in self.slots)):
+            self._trim_cache()
+            self.entry_cached = False
 
     def _clear_detection_pause(self):
         self.detection_pause_at = self.detection_gap_at = self.detection_confirmed_at = None
@@ -716,10 +768,24 @@ class ChoiceLights:
         self._clear_detection_pause()
         self.entry_items.clear()
         for glow in self.slots: glow.hide()
+        if (self.warmed or self.anchor_cached) and self.trim_at is None:
+            self.trim_at = time.monotonic() + .35
+
+    def trim_idle(self, now):
+        """Allow short recoveries, then retire once even if the game lost focus."""
+        if self.trim_at is not None and now >= self.trim_at:
+            self._trim_cache(anchors=True)
+            self.warmed.clear()
+            self.anchor_cached = False
+            self.entry_cached = False
+            self.trim_at = None
 
     def close(self):
         self.audio.close()
+        self.anchor_cached = False
         if self.warmer is not None:
             self.warmer.shutdown(wait=False,cancel_futures=True)
             self.warmer = None
+            self.warmed.clear()
+            self.trim_at = None
         for glow in self.slots: glow.close()

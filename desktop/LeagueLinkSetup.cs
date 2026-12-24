@@ -41,6 +41,7 @@ internal static partial class LeagueAutoStart {
         } finally { if (File.Exists(temp)) File.Delete(temp); }
     }
     static void InstallFiles() {
+        StandaloneBundle.VerifyForInstall();
         Directory.CreateDirectory(AppDir);
         if (!SamePath(Executable,Installed)) {
             using (var source=File.OpenRead(Executable)) InstallFile(source,Installed);
@@ -119,16 +120,21 @@ internal static partial class LeagueAutoStart {
         using (var guard=new Mutex(false,SettingsMutex)) {
             if (!Enter(guard,10000)) throw new IOException("另一份助手正在更新。");
             try {
-                if (NewerInstalled()) return false;
-                if (SamePath(Executable,Installed)) {
-                    UpdateShortcuts(true);
-                    return false;
-                }
+                // Returning false here starts this executable. Do not silently run an
+                // old download or execute a target taken from a writable registry key.
+                if (NewerInstalled()) throw new OlderPackageException();
+                if (SamePath(Executable,Installed)) return false;
                 InstallFiles();
             } finally { guard.ReleaseMutex(); }
         }
         using (var p=Process.Start(new ProcessStartInfo(Installed) { WorkingDirectory=AppDir, UseShellExecute=false }))
             return p!=null;
+    }
+    internal sealed class OlderPackageException : InvalidOperationException {
+        internal OlderPackageException() : base("本机已绑定更新版本，请从开始菜单打开「海斗小抄」。") {}
+    }
+    internal static void RefreshManualShortcuts() {
+        if (Packaged && SamePath(Executable,Installed) && !NewerInstalled()) UpdateShortcuts(true);
     }
     static string LinkPath() {
         using (var key=Registry.CurrentUser.OpenSubKey(PreferenceKey))
@@ -231,7 +237,7 @@ internal static partial class LeagueAutoStart {
         }
     }
     static LinkState ChangeLink(bool? request,string image) {
-        if (NewerInstalled()) return new LinkState("请从开始菜单打开新版助手",false);
+        if (request!=false && NewerInstalled()) return new LinkState("请从开始菜单打开新版助手",false);
         if (request==null && ReadLaunchChoice()==LaunchChoice.Disabled) return new LinkState("已关闭",false);
         if (request==false) {
             SaveLaunchChoice(LaunchChoice.Disabled);

@@ -72,7 +72,6 @@ _sig(u32.TranslateMessage, wt.BOOL, ctypes.POINTER(MSG))
 _sig(u32.DispatchMessageW, LRESULT, ctypes.POINTER(MSG))
 _sig(u32.DestroyWindow, wt.BOOL, wt.HWND)
 _sig(u32.GetForegroundWindow, wt.HWND)
-_sig(u32.SetForegroundWindow, wt.BOOL, wt.HWND)
 _sig(u32.GetDC, wt.HDC, wt.HWND)
 _sig(u32.ReleaseDC, ctypes.c_int, wt.HWND, wt.HDC)
 _sig(u32.UpdateLayeredWindow, wt.BOOL, wt.HWND, wt.HDC, ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE),
@@ -131,7 +130,6 @@ def visible_panel_rects(*, include_decoration=True):
 def choice_visibility_occlusions():
     """Separate weak tails from the windows that can cover native rail evidence."""
     return _visible_panel_rects((PANEL_TITLE, GLOW_TITLE)), _visible_panel_rects((TAIL_TITLE,))
-_sig(u32.SwitchToThisWindow, None, wt.HWND, wt.BOOL)
 _sig(u32.GetWindowThreadProcessId, wt.DWORD, wt.HWND, ctypes.POINTER(wt.DWORD))
 _sig(g32.CreateCompatibleDC, wt.HDC, wt.HDC)
 _sig(g32.CreateDIBSection, wt.HBITMAP, wt.HDC, ctypes.POINTER(BITMAPINFO), ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD)
@@ -535,9 +533,6 @@ class Panel:
                     self._pressed = None
                 return 0
             return u32.DefWindowProcW(hwnd, msg, wp, lp)
-        if msg == 0x0312 and wp == 0x4858:
-            self.hotkey_pending = getattr(self, 'hotkey_pending', 0) + 1
-            return 0
         if msg == 0x0312 and wp in (0x4859,0x485A):
             self.navigation_pending=getattr(self,'navigation_pending',0)+(1 if wp==0x485A else -1)
             return 0
@@ -546,11 +541,6 @@ class Panel:
         if msg == WM_NCHITTEST:
             return HTTRANSPARENT
         return u32.DefWindowProcW(hwnd, msg, wp, lp)
-
-    def take_hotkey(self):
-        pending = getattr(self, 'hotkey_pending', 0)
-        self.hotkey_pending = 0
-        return pending
 
     def take_navigation(self):
         pending=getattr(self,'navigation_pending',0)
@@ -664,22 +654,12 @@ class Panel:
         """把 RGBA 图按 ULW_ALPHA 要求 (预乘 alpha) 传到分层窗口。"""
         upload_started=time.perf_counter()
         w, h = img.size
-        from layer_pixels import LayerPixels, premultiplied_bgra
-        def pixels():
-            if isinstance(img, LayerPixels):
-                return img.bgra
-            if getattr(self, 'decorative_alpha', None) is not None:
-                # One native conversion for the frequently updated alpha layer.
-                rgba = img if img.mode == 'RGBA' else img.convert('RGBA')
-                return rgba.convert('RGBa').tobytes('raw', 'BGRa')
-            return premultiplied_bgra(img)
+        from layer_pixels import write_layer
+        decorative = getattr(self, 'decorative_alpha', None) is not None
         # Telemetry is owned by the overlay worker, not this reusable window.
         import sys
         metrics=getattr(sys.modules.get('overlay'),'METRICS',None)
         if metrics is None:metrics=getattr(sys.modules.get('__main__'),'METRICS',None)
-        if metrics is not None:
-            with metrics.span('pixels_premultiply'):data=pixels()
-        else:data=pixels()
         bi = BITMAPINFO()
         bi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         bi.bmiHeader.biWidth, bi.bmiHeader.biHeight = w, -h   # 负高度 = 自上而下
@@ -701,7 +681,9 @@ class Panel:
                 g32.DeleteObject(self._hbmp)
             else:self._stock_bitmap=previous
             self._hbmp,self._bits,self._bitmap_size=bitmap,bits,(w,h)
-        ctypes.memmove(self._bits,data,len(data))
+        if metrics is not None:
+            with metrics.span('pixels_premultiply'):write_layer(self._bits,img,decorative)
+        else:write_layer(self._bits,img,decorative)
         self._commit_bitmap(w, h)
         self._playbook_samples = _playbook_samples(img) if getattr(self, 'view_kind', None) == 'playbook' else []
         if metrics is not None:metrics.record('window_upload',time.perf_counter()-upload_started)
@@ -885,7 +867,7 @@ class Panel:
         self.last_check = now + 0.8
         self.watch.reset()
         if self.over_game and foreground() != fg_before:
-            # 我们从不抢焦点 (没有 SetForegroundWindow), 所以这里变的是用户自己切走了; 不拦, 只记一笔
+            # 用户在绘制过程中切走，仅记录焦点变化。
             self._log('显示面板时前台已经不是游戏了 (用户自己切走了), 等在回到游戏时再贴上去')
         return True
 
@@ -897,16 +879,6 @@ class Panel:
         if getattr(self, 'target_kind', None) != 'game' or not self._painted_owner:
             return False
         return bool(passive_choice_target((self.game, self._painted_bounds, 'game'), self._painted_owner[1]))
-
-    def _restore(self, fg_before):
-        if self.game:
-            u32.ShowWindow(self.game, 9)
-            u32.SwitchToThisWindow(self.game, True)
-            u32.SetForegroundWindow(self.game)
-        elif fg_before:
-            u32.SetForegroundWindow(fg_before)
-        self.hide()
-        self.disabled = True
 
     def _check_visible(self, now):
         """盖在游戏上时每秒看一眼: 面板真的画出来了吗。连续两次看不到就停用, 不反复弹。"""
@@ -970,7 +942,7 @@ class Panel:
         if entering:
             self._hide_controls()
             self.backgrounded = True
-            self.hotkey_pending = self.navigation_pending = 0
+            self.navigation_pending = 0
         demoted = not owner_on_top and _topmost(self.hwnd)
         if demoted and not u32.SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, LAYER_FLAGS | SWP_HIDEWINDOW):
             return False
@@ -1054,9 +1026,9 @@ class Panel:
         self.follow_target(now)
         if now - self.last_top >= KEEP_TOP_S:
             self.last_top = now
-            # Static loading rows are siblings. Do not continually swap their
-            # Z order or show them again when both are already above the game.
-            settled = (getattr(self, 'view_kind', None) == 'loading-reading'
+            # A settled badge or loading row does not need to be promoted
+            # above its siblings again every half second.
+            settled = (getattr(self, 'view_kind', None) in ('loading-reading', 'status')
                        and self.visible and u32.IsWindowVisible(self.hwnd)
                        and _topmost(self.hwnd) and self._above_game())
             if not settled and not self._present_foreground():
@@ -1079,6 +1051,19 @@ class Panel:
         self.desired = False
         self.hidden_by_focus = False
         self.backgrounded = False
+        # An explicitly dismissed panel is always repainted on its next show.
+        # Focus/background transitions keep desired=True and retain their DIB.
+        if getattr(self,'_hbmp',None) and self._bitmap_size[0]*self._bitmap_size[1] >= 131072:
+            self._free_bitmap()
+        if getattr(self,'_sct',None) is not None:
+            self._sct.close()
+            self._sct=None
+
+    def _free_bitmap(self):
+        if self._hbmp:
+            if self._stock_bitmap and self._memdc:g32.SelectObject(self._memdc,self._stock_bitmap)
+            g32.DeleteObject(self._hbmp)
+        self._hbmp=self._bits=self._stock_bitmap=self._bitmap_size=None
 
     def close(self):
         self.hide()
@@ -1088,15 +1073,10 @@ class Panel:
         if self.hwnd:
             u32.DestroyWindow(self.hwnd)
             self.hwnd = None
-        if self._hbmp:
-            if self._stock_bitmap and self._memdc:g32.SelectObject(self._memdc,self._stock_bitmap)
-            g32.DeleteObject(self._hbmp)
+        self._free_bitmap()
         if self._memdc:
             g32.DeleteDC(self._memdc)
-        self._hbmp = self._memdc = None
-        self._bits=self._stock_bitmap=self._bitmap_size=None
-        if self._sct is not None:
-            self._sct.close();self._sct=None
+        self._memdc = None
         if self in _panels:_panels.remove(self)
 
 

@@ -4,6 +4,8 @@ The measured face occupies (282,268,444,730) within a 1008x1152 HUD plate.
 The extra pixels preserve the incoming beam and the full-size arrows.
 """
 from functools import lru_cache
+from contextlib import ExitStack
+from weakref import WeakValueDictionary
 from threading import Lock
 from concurrent.futures import CancelledError
 import ctypes
@@ -70,15 +72,16 @@ class _Film:
             raise OSError('无法读取推荐光层 '+name)
         self.index = -1
         self.pixels = None
+        self.projected = WeakValueDictionary()
 
     def frame(self, index):
         if not 0 <= index < self.frame_count:
             raise IndexError('推荐光层超出有效片段')
-        if index == self.index:
+        if index == self.index and self.pixels is not None:
             return self.pixels
         # Decode sequentially during playback. Skip conversion of missed frames;
         # the 12-frame keyframe interval also bounds work on a new deal/late seek.
-        if index <= self.index or index > self.index+12:
+        if index < self.index or index > self.index+12:
             if not self.reader.set(cv2.CAP_PROP_POS_FRAMES, index):
                 raise OSError('推荐光层定位失败')
             self.index = index-1
@@ -230,22 +233,55 @@ def _tone_sample(light,tier):
     return cv2.merge((*cv2.split(color),strength))
 
 
-@lru_cache(maxsize=8)
-def _source(signal, index, tier='gold'):
+def _decode(signal, index, tier='gold'):
     name, count = CLIPS[signal]
     if tier is not None and tier not in TIERS:
         tier='gold'
-    rgb = _film(name, count, tier).frame(index)
+    reader = _film(name, count, tier)
+    rgb = reader.frame(index)
+    # The FFmpeg reader can retrieve the current frame again without seeking.
+    # Do not pin another copy after converting the sample to premultiplied BGRA.
+    reader.pixels = None
     return _emission(rgb)
 
 
-def _emission(rgb):
+# Only parallel slots playing the same clip can reuse nearby source frames.
+# An unshared decoder already retains its most recent BGR sample for retries.
+_source = lru_cache(maxsize=4)(_decode)
+
+
+def release_entry_cache(*, anchors=False, cancelled=None):
+    """Worker-side trim, never release a decoder concurrently with grab/seek."""
+    with ExitStack() as stack:
+        for lock in _locks.values():
+            stack.enter_context(lock)
+        if cancelled is not None and cancelled.is_set():
+            return
+        _source.cache_clear()
+        _film.cache_clear()
+        if anchors:
+            for lock in _tail_locks.values():
+                stack.enter_context(lock)
+            _anchor.cache_clear()
+
+
+def _emission(rgb, *, denoise=False):
     # One encoded RGB plate avoids doubling decode work. Its scalar alpha is
     # reconstructed from emission; this approximates source-over after toning.
     # It also guarantees RGB <= alpha for the Win32 premultiplied surface.
-    b,g,r = cv2.split(rgb)
-    alpha = cv2.max(b,cv2.max(g,r))
-    return cv2.merge((b,g,r,alpha))
+    # Keep split channels and idle noise removal in cache-sized strips.
+    # A full entry plate would otherwise need another 5.5 MiB per worker.
+    result = np.empty((*rgb.shape[:2],4), dtype=rgb.dtype)
+    for y in range(0, len(rgb), 64):
+        strip = rgb[y:y+64]
+        if denoise:
+            strip = cv2.LUT(strip,_REMOVE_NOISE)
+        b,g,r = cv2.split(strip)
+        alpha = cv2.max(b,g)
+        cv2.max(alpha,r,dst=alpha)
+        cv2.merge((b,g,r,alpha),dst=result[y:y+64])
+        del b,g,r,alpha
+    return result
 
 
 def _upload(pixels, left, top, bounds):
@@ -276,7 +312,7 @@ _REMOVE_NOISE[:3] = 0
 
 def _idle_pixels(bgr):
     # Remove compression noise without a spatial cut or a per-pixel selection.
-    return _emission(cv2.LUT(bgr,_REMOVE_NOISE))
+    return _emission(bgr,denoise=True)
 
 
 @lru_cache(maxsize=4)
@@ -295,13 +331,16 @@ def _tail(signal, tier='gold', slot=0):
         return _anchor(tier, slot)
 
 
-def prewarm(signal, tier, slot=0):
+def prewarm(signal, tier, slot=0, *, shared=True):
     """Prime only a requested clip on the worker, before its ambient tail."""
     with _film_lock(signal,tier):
         # A second slot may use this exact decoder while another is playing.
         # Never rewind its shared stream to prefetch the new slot.
         if _film(*CLIPS[signal],tier).index < 0:
-            _source(signal,ENTRY_START[signal],tier)
+            if shared:
+                _source(signal,ENTRY_START[signal],tier)
+            else:
+                _film(*CLIPS[signal],tier).frame(ENTRY_START[signal])
     _tail(signal,tier,slot)
 
 
@@ -349,6 +388,7 @@ class _TailStream:
         if not step and self.initial is not None:
             return self.initial
         p=self.reader.frame((step+self.offset)%len(self))
+        self.reader.pixels=None
         return _idle_upload(_idle_pixels(p),self.width,self.height,self.bounds)
 
 
@@ -364,16 +404,29 @@ def tail_step(elapsed):
     return int(max(0.,elapsed)/TAIL_CYCLE_STEP)
 
 
-def render(width, height, signal, index, *, protect, bounds=None, extend=False, tier='gold', slot=0):
+def render(width, height, signal, index, *, protect, bounds=None, extend=False, tier='gold', slot=0, shared=True):
     settled = entry_frame_count(signal)-1
     seconds = (index-PEAK_FRAME[signal])/60
     if tier is not None and (index >= settled or (extend and seconds >= 1.07)):
         return render_tail(width,height,signal,bounds=bounds,tier=tier,slot=slot)
     with _film_lock(signal,tier):
-        pixels = _source(signal,index,tier)
+        if shared and tier in TIERS and (not extend or seconds <= .75):
+            # Synchronized slots share the exact same projected layer until
+            # the per-slot glow phases begin. The last upload owns its lifetime.
+            film = _film(*CLIPS[signal],tier)
+            key = (width,height,index)
+            projected = film.projected.get(key)
+            if projected is None:
+                projected,left,top = _project_image(_source(signal,index,tier),width,height)
+                film.projected[key] = projected
+            else:
+                left,top,_,_ = project(width,height)
+            return _upload(projected,left,top,bounds)
+        pixels = (_source if shared else _decode)(signal,index,tier)
     if tier is None and protect:
         # Only archived, ungraded comparison clips used this legacy filter.
-        pixels = pixels.copy()
+        if shared:
+            pixels = pixels.copy()
         x,y,w,h = FACE
         face = pixels[y:y+h,x:x+w]
         cv2.multiply(face,_protection(round(height/width,3)),face,scale=1/255)
@@ -381,7 +434,8 @@ def render(width, height, signal, index, *, protect, bounds=None, extend=False, 
         # The opening beam already fades out from .86 to 1.07 s. Introduce
         # the isolated rim at the original .75 s cue, without stacking light.
         a = float(_smooth((seconds-.75)/.22))
-        pixels = pixels.copy()
+        if shared:
+            pixels = pixels.copy()
         x,y,w,h = FACE
         l,t,pw,ph = _idle_geometry(w,h)
         part = pixels[y+t:y+t+ph,x+l:x+l+pw]

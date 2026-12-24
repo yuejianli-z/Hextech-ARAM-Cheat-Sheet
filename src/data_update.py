@@ -6,10 +6,12 @@ module preserves that provenance; it cannot reconstruct a post-hotfix sample.
 import argparse
 import contextlib
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
+import ssl
 import subprocess
 import time
 import urllib.error
@@ -29,9 +31,11 @@ BASE = 'https://raw.githubusercontent.com/czgreat/aramhex-data/main/'
 NAMES = ('meta.json', 'heroes.json', 'augments.json', 'hero_augments.json')
 MAX_FILE = 16 * 1024 * 1024
 PLAYER_FEED = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/data/'
+PLAYER_API = 'https://api.github.com/repos/yuejianli-z/Hextech-ARAM-Cheat-Sheet/contents/'
 PLAYER_CHANNEL = 'github-v2'
 INTERVAL = 3600
 RETRY = 15 * 60
+LOCK_BUSY = 75  # Do not mask Python startup or argparse failures (exit 2).
 # Older caches of the same batch did not include checked equipment projections.
 DATA_CHECKS = 5
 
@@ -184,16 +188,54 @@ def published_equipment(latest, feed):
                                'releases/' + revision + '/')
 
 
-def fetch_bytes(base, relative, expected=None):
-    if not re.fullmatch(r'[A-Za-z0-9_./-]+', relative) or '..' in relative:
+def _check_deadline(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('network: timed out')
+    return remaining
+
+
+def fetch_bytes(base, relative, expected=None, *, api=False, timeout=15, deadline=None):
+    if not re.fullmatch(r'[A-Za-z0-9_./-]+', relative) or '..' in relative or relative.startswith('/'):
         raise ValueError('Unsafe source path')
     if base.startswith('https://'):
         base = base.rstrip('/') + '/'
-        request = urllib.request.Request(base + relative, headers={'User-Agent': 'HextechRuneAssistant-Data/1'})
-        with urllib.request.urlopen(request, timeout=15) as response:
-            if not response.geturl().startswith(base):
+        headers = {'User-Agent': 'HextechRuneAssistant-Data/1'}
+        url = base + relative
+        if api:
+            if base != PLAYER_FEED:
+                raise ValueError('Unexpected data feed')
+            # The default API media type wraps small files in JSON. Use raw bytes
+            # for every file, including the multi-MiB resource table.
+            headers['Accept'] = 'application/vnd.github.raw+json'
+            url = PLAYER_API + relative + '?ref=data'
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            actual = response.geturl()
+            valid = actual == url if base == PLAYER_FEED else actual.startswith(base)
+            if not valid:
                 raise ValueError('Unexpected download redirect')
-            content = response.read(MAX_FILE + 1)
+            if deadline is None:
+                content = response.read(MAX_FILE + 1)
+            else:
+                declared = response.headers.get('Content-Length')
+                if declared is not None:
+                    if not declared.isascii() or not declared.isdecimal() or int(declared) > MAX_FILE:
+                        raise ValueError('Invalid data file size')
+                    declared = int(declared)
+                # A socket timeout only bounds inactivity. read1 yields between
+                # underlying reads so a slow trickle cannot run past the job.
+                content = bytearray()
+                while len(content) <= MAX_FILE:
+                    _check_deadline(deadline)
+                    chunk = response.read1(min(65536, MAX_FILE + 1 - len(content)))
+                    if not chunk:
+                        break
+                    content.extend(chunk)
+                _check_deadline(deadline)
+                if declared is not None and len(content) != declared:
+                    raise ConnectionError('Incomplete network response')
+                content = bytes(content)
     else:
         root = Path(base)
         if not root.is_absolute() or '://' in base:
@@ -205,6 +247,82 @@ def fetch_bytes(base, relative, expected=None):
     if expected and (len(content) != expected['size'] or hashlib.sha256(content).hexdigest() != expected['sha256']):
         raise ValueError('Source size/hash mismatch: ' + relative)
     return content
+
+
+class _GameStarted(Exception):
+    pass
+
+
+def _network_error(error):
+    # No proxy address, credentials, absolute file path or signed URL in status.
+    if isinstance(error, urllib.error.HTTPError):
+        return OSError('network: HTTP ' + str(error.code))
+    reason = getattr(error, 'reason', error)
+    if isinstance(reason, TimeoutError) or 'timed out' in str(reason).lower():
+        return TimeoutError('network: timed out')
+    if isinstance(reason, ssl.SSLError) or 'tls' in str(reason).lower():
+        return OSError('network: TLS')
+    return OSError('network: disconnected')
+
+
+def _api_retry_at(error):
+    """Respect GitHub's wait hints without disabling the independent Raw feed."""
+    headers = error.headers or {}
+    if error.code != 429 and not (error.code == 403 and
+            (headers.get('X-RateLimit-Remaining') == '0' or headers.get('Retry-After'))):
+        return 0
+    now = time.time()
+    until = now + 60
+    for key, base in (('Retry-After', now), ('X-RateLimit-Reset', 0)):
+        if key == 'X-RateLimit-Reset' and headers.get('X-RateLimit-Remaining') != '0':
+            continue
+        delay = headers.get(key, '')
+        if isinstance(delay, str) and re.fullmatch('[0-9]{1,12}', delay):
+            until = max(until, base + int(delay) + 1)
+    return min(now + INTERVAL + 60, until)
+
+
+def _player_download(busy, state=None):
+    """Switch origins at most once per sync. Never retry an invalid publication."""
+    api = False
+    if state is None:
+        state = {}
+    until = state.get('apiRetryAt')
+    if type(until) not in (int, float) or not time.time() < until <= time.time() + INTERVAL + 60:
+        state.pop('apiRetryAt', None)
+    # The desktop terminates the helper at 100 s. Reserve time for validation
+    # and the atomic status write, even when the transport fails mid-release.
+    deadline = time.monotonic() + 75
+
+    def download(name, expected=None):
+        nonlocal api
+        while True:
+            if busy():
+                raise _GameStarted
+            if api and time.time() < state.get('apiRetryAt', 0):
+                raise OSError('network: API cooldown')
+            remaining = _check_deadline(deadline)
+            try:
+                return fetch_bytes(PLAYER_FEED, name, expected, api=api,
+                                   timeout=min(15, remaining), deadline=deadline)
+            except urllib.error.HTTPError as error:
+                error.close()
+                if api:
+                    retry = _api_retry_at(error)
+                    if retry:
+                        state['apiRetryAt'] = retry
+                # Preserve the 404-only legacy rule. Do not retry rate limits,
+                # access denials or bad requests on a different host.
+                if error.code == 404 and name == 'latest-v2.json':
+                    raise
+                if api or error.code not in (408, 500, 502, 503, 504):
+                    raise _network_error(error) from error
+            except (OSError, http.client.HTTPException) as error:
+                if api:
+                    raise _network_error(error) from error
+            api = True
+
+    return download
 
 
 def manifest_valid(latest, baseline, game_build=None):
@@ -529,9 +647,11 @@ _HISTORY_REASONS = {
 }
 _FAILURE_KINDS = (
     (('timed out', 'timeout'), '检查超时'),
+    (('network: tls',), '安全连接失败'),
+    (('network: http 403', 'network: http 429', 'network: api cooldown'), '请求受限'),
     (('older', 'downgrade'), '更新源版本较旧'),
     (('hash', 'digest', 'integrity', 'mismatch'), '数据校验失败'),
-    (('urlopen', 'connection', 'http error', 'network'), '网络连接失败'),
+    (('urlopen', 'connection', 'http error', 'network', 'tls', 'ssl', 'incompleteread'), '网络连接失败'),
     (('invalid', 'unsupported', 'incompatible'), '数据格式不兼容'),
 )
 
@@ -589,7 +709,11 @@ def _write_history(cache, status, record):
                     rows.append(inherited)
     if record:
         event = status
-        if status.get('state') == 'deferred-game':
+        # A pending release can be activated locally long after the actual
+        # network check. Date the event without overwriting the cloud timestamp.
+        if status.get('state') == 'deferred-game' or (
+                rows and rows[0]['state'] == 'pending-idle' and
+                status.get('state') in ('updated', 'current') and rows[0]['at'] == status.get('checkedAt')):
             event = dict(status, checkedAt=datetime.now(timezone.utc).isoformat())
         row = _history_row(event)
         if row and (not rows or row != rows[0]):
@@ -621,12 +745,29 @@ def save_status(state,cache,baseline_dir,game_build, *, record=False):
     return state
 
 
+def _cached_status(cache):
+    # A malformed file or a wall-clock correction must not permanently disable
+    # checks. The actual installed data has independent, verified pointers.
+    try:
+        state = load_source((cache / 'status.json').read_bytes())
+        if not isinstance(state, dict):
+            return {}
+        due = state.get('nextCheck', 0)
+        if type(due) not in (int, float) or not 0 <= due <= time.time() + INTERVAL:
+            return {}
+        if state.get('state') not in ('current', 'updated', 'pending-idle', 'deferred-game', 'kept-previous'):
+            return {}
+        if state.get('state') == 'pending-idle' and not (cache / 'pending.json').exists():
+            state['nextCheck'] = 0
+        return state
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
 def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=False,
         prepare_only=False, game_build=None, feed=None):
     cache.mkdir(parents=True, exist_ok=True)
-    state = {}
-    with contextlib.suppress(OSError, ValueError):
-        state = read(cache / 'status.json')
+    state = _cached_status(cache)
     if game_build:
         from match_headliner import rule_pack
         modes=rule_pack(game_build,cache)
@@ -647,21 +788,32 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
         state['channel'] = PLAYER_CHANNEL
     else:
         state.pop('channel', None)
+    activated = False
     if not prepare_only and (cache / 'pending.json').exists():
         try:
             result = activate(read(cache / 'pending.json'), cache, baseline_dir, busy, game_build)
-            state.update(state=result)
+            state.update(state=result, error=None)
             if result in ('updated', 'current'):
+                # A prior run may have stopped between committing active.json
+                # and removing the pending pointer.
+                with contextlib.suppress(OSError):
+                    (cache / 'pending.json').unlink()
+                activated = True
                 _retire_idle(cache, busy)
-        except (OSError, ValueError, KeyError, TypeError):
-            (cache / 'pending.json').unlink(missing_ok=True)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            with contextlib.suppress(OSError):
+                (cache / 'pending.json').unlink(missing_ok=True)
+            state['nextCheck'] = 0
     if not force and not build_changed and time.time() < state.get('nextCheck', 0):
-        return save_status(state,cache,baseline_dir,game_build)
+        return save_status(state,cache,baseline_dir,game_build,record=activated)
     try:
         read_feed = download is None
         if read_feed:
             base = feed or player_feed()
-            download = lambda name, expected=None: fetch_bytes(base, name, expected)
+            if public_feed and base.startswith('https://'):
+                download = _player_download(busy, state)
+            else:
+                download = lambda name, expected=None: fetch_bytes(base, name, expected)
         latest = player_manifest(download) if read_feed else load_source(download('latest.json'))
         resource_info = None
         if 'resources' in latest.get('knowledge_base', {}):
@@ -692,7 +844,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
         else:
             raw = {}
             for name in NAMES:
-                if (not read_feed or base.startswith('https://')) and busy():
+                if not public_feed and (not read_feed or base.startswith('https://')) and busy():
                     state.update(state='deferred-game', nextCheck=0, error=None)
                     return save_status(state, cache, baseline_dir, game_build, record=True)
                 raw[name] = download(release_path + latest['path'] + '/' + name, latest['files'][name])
@@ -719,6 +871,8 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
             _retire_idle(cache, busy)
         state.update(state=result, checkedAt=datetime.now(timezone.utc).isoformat(), nextCheck=time.time() + INTERVAL,
                      snapshotAt=latest['snapshot_at'], sourceSeq=latest['seq'], window=latest['window'], error=None)
+    except _GameStarted:
+        state.update(state='deferred-game', nextCheck=0, error=None)
     except Exception as error:
         state.update(state='kept-previous', checkedAt=datetime.now(timezone.utc).isoformat(),
                      nextCheck=time.time() + RETRY, error=str(error)[:300])
@@ -737,11 +891,16 @@ def main():
     import msvcrt
     args.cache.mkdir(parents=True, exist_ok=True)
     with (args.cache / 'update.lock').open('a+b') as lock:
-        lock.seek(0); lock.write(b'0'); lock.flush(); lock.seek(0)
+        if lock.tell() == 0:
+            lock.write(b'0')
+            lock.flush()
+        lock.seek(0)
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
-            return 0
+            # The desktop must not display another process's previous success
+            # as this invocation's result. It retries an occupied lock later.
+            return LOCK_BUSY
         result = run(args.cache, args.baseline, force=args.force, prepare_only=args.prepare_only,
                      game_build=installed_game_build(), feed=args.feed)
         print(json.dumps(result, ensure_ascii=False))

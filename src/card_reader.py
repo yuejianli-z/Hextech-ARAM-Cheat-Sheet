@@ -30,6 +30,12 @@ class CardReader:
         self._key=None;self._pixels=None;self._hits=None;self._at=0.
         self.shard_slots=()
 
+    def _expire_frame(self):
+        # Stable titles can postpone the next OCR for seconds. The old pixels
+        # stop being reusable much earlier, independently of the shard result.
+        if self._pixels is not None and self.clock()-self._at>=.75:
+            self._key=self._pixels=self._hits=None
+
     def read(self,band,factor,mode,band_left,view_left,view_width,frames=None):
         # Only an exact, complete, very recent result may be reused. Incomplete
         # reads always retry; any pixel change (including a reroll) invalidates it.
@@ -38,11 +44,14 @@ class CardReader:
         def slot_at(x):
             return slot_of(offset+x,view_width,frames)
         key=(band.size,factor,mode,band_left,view_left,view_width,tuple(frames or ()))
-        pixels=band.tobytes()
-        if (key==self._key and self._pixels==pixels and self._hits is not None
-                and self.clock()-self._at<.75):
-            self.metrics.count('ocr_exact_frame_reuse')
-            return [dict(h) for h in self._hits],[],[]
+        self._expire_frame()
+        if key==self._key and self._hits is not None:
+            if self._pixels==band.tobytes():
+                self.metrics.count('ocr_exact_frame_reuse')
+                return [dict(h) for h in self._hits],[],[]
+        # No further reuse is possible. Release the previous full band before
+        # making any enlarged fallback images, especially on rerolls.
+        self.clear()
         covered=covered_title_slots(band,frames,offset)
         if covered:
             if len(covered)==count:
@@ -75,6 +84,7 @@ class CardReader:
             for line in lines:line['x']/=factor
             collect_shards(lines)
             hits=[h for h in find_augments(im,lines) if slot_at(h['x']) not in covered]
+            del im
         lines2=[]
         if mode in ('scan','burst') and len(parsed_slots())<count-len(covered):
             self.metrics.count('ocr_fallback_frames')
@@ -88,6 +98,7 @@ class CardReader:
                     seen={h['name'] for h in hits}
                     for hit in find_augments(im2,lines2):
                         if slot_at(hit['x']) not in covered and hit['name'] not in seen:hits.append(hit);seen.add(hit['name'])
+                    del im2
             for slot in range(1,count+1):
                 if slot in covered or slot in parsed_slots():continue
                 with self.metrics.span('ocr_fallback_slot'):
@@ -102,7 +113,9 @@ class CardReader:
                     got=[]
                     slot_lines = ocr_lines(enlarged)
                     collect_shards(slot_lines, x0, 3.5)
-                    for hit in find_augments(enlarged,slot_lines):
+                    slot_hits = find_augments(enlarged,slot_lines)
+                    del enlarged
+                    for hit in slot_hits:
                         x=x0+hit['x']/3.5
                         if slot_at(x)==slot:
                             hit['x']=x;got.append(hit)
@@ -114,7 +127,6 @@ class CardReader:
                             hit['x']+=x0
                             if (slot_at(hit['x'])==slot
                                     and hit['name'] not in {h['name'] for h in hits}):hits.append(hit)
-        self.clear()
         if shards and not any(hit.get('score',0)>=.99999 for hit in hits):
             names = tuple(next(iter(shards[slot])) if len(shards.get(slot,()))==1 else None
                           for slot in range(1,count+1))
@@ -124,6 +136,6 @@ class CardReader:
         complete_augments = (len(hits)==count and len({h['id'] for h in hits})==count and
                              len({slot_at(h['x']) for h in hits})==count and
                              all(h.get('score',0)>=.99999 for h in hits))
-        if complete_augments or (self.shard_slots and all(self.shard_slots)):
-            self._key,self._pixels,self._hits,self._at=key,pixels,[dict(h) for h in hits],self.clock()
+        if not covered and (complete_augments or (self.shard_slots and all(self.shard_slots))):
+            self._key,self._pixels,self._hits,self._at=key,band.tobytes(),[dict(h) for h in hits],self.clock()
         return hits,lines,lines2

@@ -12,7 +12,11 @@
 
 [数据分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [同步记录](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [下载检查](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
 
-在下载页的 **Assets** 里点带版本号的程序，例如 `HextechAssistant-0.1.88.exe`。首次使用请确认 Windows 已安装简体中文 OCR，游戏内按 **Esc → 视频 → 窗口模式 → 无边框**。
+在下载页的 **Assets** 里只需下载一个带版本号的 **.exe**，双击即可运行。找不到文件时可以[直接下载 0.1.94](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.1.94/HextechAssistant-0.1.94.exe)。**Code → Download ZIP** 和 **Source code** 是源码包，里面没有可运行的 EXE。
+
+首次使用请确认 Windows 已安装简体中文 OCR，游戏内按 **Esc → 视频 → 窗口模式 → 无边框**。[启动报错、更新失败或掉帧怎么排查](docs/guide.md#更新与排查)
+
+**只在海克斯大乱斗显示推荐**，包括自定义房间里的海克斯大乱斗。普通大乱斗、召唤师峡谷和人机对局都不显示。客户端还没确认模式时，浮窗会等到确认后再出现。
 
 ## 初选
 
@@ -56,7 +60,7 @@
 
 ## 玩法手册
 
-按住 **~** 查看这套打法的符文搭配、装备和操作细节。点屏幕右侧的圆形图标可以固定手册。
+按住 `~` 查看符文搭配、出装和操作细节，松开收起。想一直看，点击屏幕右侧的圆标固定手册，按 **Esc** 关闭。
 
 ![玩法手册，德莱文的四套打法、符文胜率、出装和操作细节](docs/images/playbook.png)
 

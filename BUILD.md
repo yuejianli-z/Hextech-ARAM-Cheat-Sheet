@@ -1,6 +1,6 @@
 # 从源码构建 Windows 桌面版
 
-普通用户可以直接在 [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) 下载带版本号的程序，例如 `HextechAssistant-0.1.88.exe`。下面的步骤适合希望核对、修改或重新编译桌面版的开发者。
+普通用户可以直接在 [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) 下载带版本号的程序，例如 `HextechAssistant-0.1.94.exe`。下面的步骤适合希望核对、修改或重新编译桌面版的开发者。
 
 ## 构建范围
 
@@ -18,7 +18,7 @@
 ## 构建与验证
 
 1. 获取与发行标签一致的仓库源码，在根目录新建 `seed` 文件夹。
-2. 将同一发行页的 EXE 与 `SHA256SUMS.txt` 放入 `seed`。构建 0.1.88 时也可使用 [0.1.87 正式版](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/tag/v0.1.87) 的资源。保留原始文件名，每次只放一份安装包。校验值必须取自可信的发行页。
+2. 将同一发行页的 EXE 与 `SHA256SUMS.txt` 放入 `seed`。保留原始文件名，每次只放一份安装包。校验值必须取自可信的发行页。
 3. 从仓库根目录运行以下 PowerShell 命令。带版本号的附件和历史固定文件名均可使用。
 
 ```powershell
@@ -32,7 +32,7 @@ $digest = ($lines[0] -split '\s+')[0]
 python -B -X utf8 build_standalone.py --seed $seed.FullName --sha256 $digest --check
 ```
 
-结果写入 `build/HextechAssistant-0.1.88.exe`。输入包保持不变。校验或编译失败时不会替换上次成功的输出。默认版本号为 `0.1.88`，使用 `--version` 指定本地测试版本后，输出文件名也会随之变化。
+结果写入 `build/HextechAssistant-0.1.94.exe`。输入包保持不变。校验或编译失败时不会替换上次成功的输出。默认版本号为 `0.1.94`，使用 `--version` 指定本地测试版本后，输出文件名也会随之变化。
 
 `--check` 会在一次性工作目录调用新程序的解包逻辑，检查冷启动和缓存复用，逐项比对解包后的助手脚本，最后用包内 Python 执行离线回归测试。它不启动游戏或安装登录联动。依赖私人录像、截图和旧发布记录的测试在报告中标记为跳过。常规编译可以省略此选项。
 

@@ -60,8 +60,7 @@ def offer_paint(offer_ids, count):
     return next(iter(tiers)) if len(tiers) == 1 and None not in tiers else 'neutral'
 
 
-@lru_cache(maxsize=8)
-def _ground(width, paint, height=138):
+def _make_ground(width, paint, height=138):
     metal, shade, base = _PALETTE[paint]
     strip = Image.new('RGBA', (1, 2))
     strip.putpixel((0, 0), ImageColor.getrgb(shade))
@@ -80,6 +79,10 @@ def _ground(width, paint, height=138):
         mask.putpixel((width*2-1-x, 0), round(255*x/280))
     strip.putalpha(mask.resize(strip.size))
     return strip
+
+
+# Full-size banners reuse the original surface. The veil caches only its reduced border.
+_ground = lru_cache(maxsize=8)(_make_ground)
 
 
 class _Banner:
@@ -248,7 +251,7 @@ def _veil_layers(count, paint):
     axis = np.exp(-((x-width/2)/95)**4 - ((y-139)/40)**4)
     wash += (.70 - wash) * axis
     wash = Image.fromarray(np.rint(wash * 255).astype('uint8'))
-    border = _ground(width, paint, PICK_BODY).resize(mask.size, Image.Resampling.BOX)
+    border = _make_ground(width, paint, PICK_BODY).resize(mask.size, Image.Resampling.BOX)
     return mask, mix, Image.fromarray(fallback), wash, border
 
 

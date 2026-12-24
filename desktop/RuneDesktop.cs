@@ -54,6 +54,15 @@ internal static class Program {
         if (args.Length > 0 && (args[0] == LeagueAutoStart.WatchArgument || args[0] == LeagueAutoStart.StartArgument)) return 0;
         if (args.Length==0) {
             try { if (LeagueAutoStart.OpenInstalled()) return 0; }
+            catch (LeagueAutoStart.OlderPackageException error) {
+                MessageBox.Show(error.Message, "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return 0;
+            }
+            catch (InvalidDataException error) {
+                Log("league package: "+error.Message);
+                MessageBox.Show(error.Message, "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 2;
+            }
             catch (Exception error) { Log("league local copy: "+error.Message); }
         }
         return RunDesktop(null);
@@ -71,8 +80,23 @@ internal static class Program {
             }
             if (!first) {
                 if (automatic) return 0;
-                try { LeagueAutoStart.SyncLink(null,LeagueAutoStart.ClientImage()); }
-                catch (Exception ex) { Log("league link update: "+ex.Message); }
+                try {
+                    Version before=LeagueAutoStart.LinkedVersion();
+                    var link=LeagueAutoStart.SyncLink(null,LeagueAutoStart.ClientImage());
+                    Version after=LeagueAutoStart.LinkedVersion();
+                    LeagueAutoStart.RefreshManualShortcuts();
+                    if (link.Repair || (link.Enabled && before!=null && after!=null && after>before)) {
+                        string message=link.Repair ? link.Text+"，请在「启动与诊断」中检查联动。" :
+                            "已绑定 "+after+"。已有窗口仍在运行，请从托盘退出后重新打开，或等下次启动联盟。";
+                        Log("league link update: "+message);
+                        MessageBox.Show(message, "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return 0;
+                    }
+                } catch (Exception ex) {
+                    Log("league link update: "+ex.Message);
+                    MessageBox.Show("联动更新未完成。"+ex.Message, "海斗小抄", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return 2;
+                }
                 try { using (var request = EventWaitHandle.OpenExisting(@"Local\LOLHextechAssistant.Show.v1")) request.Set(); }
                 catch (WaitHandleCannotBeOpenedException) { }
                 return 0;
@@ -84,9 +108,13 @@ internal static class Program {
                 {
                     try {
                         Bundle = StandaloneBundle.Ensure();
+                        if (!automatic) {
+                            try { LeagueAutoStart.RefreshManualShortcuts(); }
+                            catch (Exception ex) { Log("shortcut update: "+ex.Message); }
+                        }
                         if (automatic && client.WaitOne(0)) return 0;
                         Log("desktop launch: " + (automatic ? "league-client pid=" + client.Pid : "manual") + " | " + Root);
-                        using (var window = new AssistantWindow(false)) {
+                        using (var window = new AssistantWindow(false, automatic)) {
                             if (automatic) {
                                 using (var context = new ApplicationContext()) {
                                     window.FormClosed += delegate { context.ExitThread(); };
@@ -146,6 +174,15 @@ internal static class Program {
     [DataMember] public string state;
     [DataMember] public bool ready;
     [DataMember] public string error;
+    [DataMember] public CheckTimings timingsMs;
+}
+[DataContract] internal sealed class CheckTimings {
+    [DataMember] public double imports, recommendation, render, ocr, probe, total;
+    public override string ToString() {
+        return String.Format(System.Globalization.CultureInfo.InvariantCulture,
+            "total={0:F1} imports={1:F1} recommendation={2:F1} render={3:F1} ocr={4:F1} probe={5:F1}",
+            total, imports, recommendation, render, ocr, probe);
+    }
 }
 [DataContract] internal sealed class Worker {
     [DataMember] public string name;
@@ -222,11 +259,12 @@ internal sealed class AssistantWindow : Form {
     internal static readonly Color Accent = ColorTranslator.FromHtml("#C8AA6E");
     internal static readonly Color Green = ColorTranslator.FromHtml("#A4D6B2");
     readonly bool preview;
-    readonly SkinText title, description;
+    string currentTitle;
+    AssistantUpdate.Result lastVersion;
+    Exception lastDataError;
     bool matchConfirmed, dataUpdateBlocked;
-    readonly SkinButton primary, settings;
-    readonly LeagueSkin skin;
-    readonly LeagueTrayMenu trayMenu;
+    LeagueSkin skin;
+    LeagueTrayMenu trayMenu;
     bool paused;
     bool leagueAutoLaunch, autoLaunchBusy, linkRepair;
     bool autoLaunchEnabled = true, autoExitEnabled = true;
@@ -235,7 +273,6 @@ internal sealed class AssistantWindow : Form {
     bool loadingChoiceSettings;
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer pulse;
-    readonly ToolTip tips;
     readonly OwnedJob job = new OwnedJob();
     readonly OwnedJob perfJob = new OwnedJob();
     readonly System.Windows.Forms.Timer perfTimer = new System.Windows.Forms.Timer { Interval = 5000 };
@@ -243,7 +280,6 @@ internal sealed class AssistantWindow : Form {
     DateTime nextPerfStart = DateTime.MinValue;
     double displayedPerfWall = -1;
     readonly object helperGate = new object();
-    static readonly System.Drawing.Text.PrivateFontCollection uiFonts = LoadUiFonts();
     Process supervisor;
     bool closing, allowClose, busy, running, exitRequested;
     string screen = "checking", lastSignature;
@@ -255,18 +291,16 @@ internal sealed class AssistantWindow : Form {
     bool checkingVersion, manualVersionCheck;
     Version pendingRelease;
     DateTime nextDataCheck=DateTime.MinValue;
-    DateTime nextFrameCheck = DateTime.MinValue;
     DateTime nextWindowModeCheck, nextConfigLookup;
     bool checkingWindowMode;
     string gameConfig;
-    IntPtr leagueClient;
-    uint leagueClientPid;
-    string lastFrameMeasurement;
+    readonly Size fixedFrame;
     internal const int DesignWidth = 1120, DesignHeight = 640;
-    // Centred over the client, leave 1/16 of its size visible on each side.
+    // Use the original standalone layout, independent of League client visibility.
     const double DesktopScale = 9.0 / 8.0;
 
-    internal AssistantWindow(bool visualPreview) {
+    internal AssistantWindow(bool visualPreview) : this(visualPreview, false) { }
+    internal AssistantWindow(bool visualPreview, bool deferWindow) {
         preview = visualPreview;
         Text = "海斗小抄";
         BackColor = Paper;
@@ -276,23 +310,85 @@ internal sealed class AssistantWindow : Form {
             try { int rounded = 2; Native.DwmSetWindowAttribute(Handle,33,ref rounded,4); }
             catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
         };
-        Size leagueSize = visualPreview ? Size.Empty : LeagueClientSize();
-        Screen target = Screen.FromHandle(leagueSize.IsEmpty ? Native.GetForegroundWindow() : leagueClient);
-        double openingDpi = MonitorScale(target);
-        ClientSize = WindowSize(target.WorkingArea, openingDpi, leagueSize);
-        RecordFrame(leagueSize, ClientSize, openingDpi);
+        Screen target = Screen.FromHandle(Native.GetForegroundWindow());
+        fixedFrame = WindowSize(target.WorkingArea, MonitorScale(target));
+        ClientSize = fixedFrame;
+        MinimumSize = MaximumSize = fixedFrame;
         StartPosition = FormStartPosition.Manual;
         Location = new Point(target.WorkingArea.Left + (target.WorkingArea.Width - ClientSize.Width) / 2,
                              target.WorkingArea.Top + (target.WorkingArea.Height - ClientSize.Height) / 2);
         MaximizeBox = false; DoubleBuffered = true;
-        skin = new LeagueSkin();
-        Icon = skin.AppIcon;
-        title = skin.Title; description = skin.Description;
-        primary = skin.Primary; settings = skin.Settings;
-        var host = new System.Windows.Forms.Integration.ElementHost { Dock = DockStyle.Fill, Child = skin.ScaledSurface(), BackColor=Paper, BackColorTransparent=false };
+        Icon = Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
+        tray = new NotifyIcon { Icon = Icon, Text = "海斗小抄 · 正在准备", Visible = !preview };
+        // This bridge never paints: it forwards native tray mouse/keyboard
+        // menu activation after the canceled WinForms opening has unwound.
+        var trayBridge=new ContextMenuStrip();
+        trayBridge.Items.Add(new ToolStripMenuItem("海斗小抄"));
+        trayBridge.Opening+=delegate(object sender,System.ComponentModel.CancelEventArgs e) {
+            e.Cancel=true;
+            var anchor=TrayPopupAnchor.Capture(tray);
+            if(!closing)BeginInvoke((Action)delegate {if(!closing){EnsureTrayMenu();trayMenu.OpenFromTray(anchor);}});
+        };
+        tray.ContextMenuStrip=trayBridge;
+        tray.MouseClick += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) RestoreWindow(); };
+        pulse = new System.Windows.Forms.Timer { Interval = 600 };
+        pulse.Tick += delegate {
+            if (!closing) RefreshProcessPresence((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
+            if (Program.ShowRequest != null && Program.ShowRequest.WaitOne(0)) RestoreWindow();
+            if (!closing && running) RefreshHealth();
+            else if (!closing) UpdateGameState((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
+            if (!closing && !exitRequested) RefreshReleaseNotice();
+            if (!closing && Visible && WindowState == FormWindowState.Normal && skin.CurrentPage=="status")
+                RefreshWindowMode();
+            if(!preview&&!closing&&(running||paused)&&!busy) MaybeUpdateData();
+        };
+        if (!preview) pulse.Start();
+        Resize += delegate { if (WindowState == FormWindowState.Minimized) HideToTray(); };
+        FormClosing += OnClosing;
+        VisibleChanged += delegate {
+            UpdatePerfSubscription();
+            if (Visible && !closing && !preview && skin!=null) skin.PrepareLibrary();
+        };
+        perfTimer.Tick += delegate { RefreshPerformance(); };
+        Shown += async delegate {
+            if (preview) return;
+            if (leagueAutoLaunch) await UpdateAutoLaunch(null);
+            else {
+                StartupNotification.Notify(this, false, false);
+                CheckVersion(false);
+                await Task.WhenAll(CheckAndStart(false), UpdateAutoLaunch(null, null, true));
+            }
+        };
+        SetScreen("checking");
+        if (!deferWindow) EnsureSurface();
+    }
+    // A client launch may remain in the tray for several games. Build the two
+    // WPF trees independently on the UI thread only when each is requested.
+    void EnsureTrayMenu() {
+        if (trayMenu != null) return;
+        trayMenu=new LeagueTrayMenu(delegate { RestoreWindow(); },TogglePause,
+            delegate { exitRequested=true;Close(); });
+        trayMenu.SetState(currentTitle,paused,!busy&&(running||paused),screen=="ready");
+    }
+    void EnsureSurface() {
+        if (skin != null) return;
+        skin = new LeagueSkin(Icon);
+        var host = new System.Windows.Forms.Integration.ElementHost { Dock = DockStyle.Fill };
+        // This host only ever has a solid backdrop. The interop translators
+        // otherwise rasterize window-size background images on every resize.
+        host.PropertyMap.Remove("BackColor");
+        host.PropertyMap.Remove("BackgroundImage");
+        host.PropertyMap.Remove("BackgroundImageLayout");
+        host.BackColor = Paper;
+        var surface = skin.ScaledSurface();
+        var background = new System.Windows.Media.SolidColorBrush(
+            System.Windows.Media.Color.FromArgb(Paper.A, Paper.R, Paper.G, Paper.B));
+        background.Freeze();
+        surface.Background = background;
+        host.Child = surface;
         Controls.Add(host);
-        primary.View.Click += delegate { PrimaryAction(); };
-        settings.View.Click += delegate {
+        skin.Primary.View.Click += delegate { PrimaryAction(); };
+        skin.Settings.View.Click += delegate {
             try { Process.Start(new ProcessStartInfo("ms-settings:regionlanguage") { UseShellExecute = true }); }
             catch (Exception error) { Program.Log("settings: " + error.Message); SetScreen("error"); }
         };
@@ -304,7 +400,8 @@ internal sealed class AssistantWindow : Form {
             nextWindowModeCheck = DateTime.MinValue;
             if (String.IsNullOrEmpty(gameConfig)) nextConfigLookup = DateTime.MinValue;
         };
-        skin.Caption.MouseLeftButtonDown += delegate {
+        skin.Caption.MouseLeftButtonDown += delegate(object sender, System.Windows.Input.MouseButtonEventArgs click) {
+            if (click.ClickCount != 1) return;
             Native.ReleaseCapture(); Native.SendMessage(Handle, 0xA1, new IntPtr(2), IntPtr.Zero);
         };
         skin.NavSettings.Click += delegate {
@@ -335,55 +432,13 @@ internal sealed class AssistantWindow : Form {
             await CheckAndStart(install, true);
         };
         SetUpCardLayouts();
-        tips = new ToolTip();
-        tray = new NotifyIcon { Icon = Icon, Text = "海斗小抄 · 正在准备", Visible = !preview };
-        trayMenu=new LeagueTrayMenu(delegate { RestoreWindow(); },TogglePause,
-            delegate { exitRequested=true;Close(); });
-        // This bridge never paints: it forwards native tray mouse/keyboard
-        // menu activation after the canceled WinForms opening has unwound.
-        var trayBridge=new ContextMenuStrip();
-        trayBridge.Items.Add(new ToolStripMenuItem("海斗小抄"));
-        trayBridge.Opening+=delegate(object sender,System.ComponentModel.CancelEventArgs e) {
-            e.Cancel=true;
-            var anchor=TrayPopupAnchor.Capture(tray);
-            if(!closing)BeginInvoke((Action)delegate {if(!closing)trayMenu.OpenFromTray(anchor);});
-        };
-        tray.ContextMenuStrip=trayBridge;
-        tray.MouseClick += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) RestoreWindow(); };
-        pulse = new System.Windows.Forms.Timer { Interval = 600 };
-        pulse.Tick += delegate {
-            if (!closing) RefreshProcessPresence((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
-            if (Program.ShowRequest != null && Program.ShowRequest.WaitOne(0)) RestoreWindow();
-            if (!closing && Visible && WindowState == FormWindowState.Normal && DateTime.UtcNow >= nextFrameCheck) RefreshFrame();
-            if (!closing && running) RefreshHealth();
-            else if (!closing) UpdateGameState((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
-            if (!closing && !exitRequested) RefreshReleaseNotice();
-            if (!closing && Visible && WindowState == FormWindowState.Normal && skin.CurrentPage=="status")
-                RefreshWindowMode();
-            if(!preview&&!closing&&(running||paused)&&!busy) MaybeUpdateData();
-        };
-        if (!preview) pulse.Start();
-        Resize += delegate { if (WindowState == FormWindowState.Minimized) HideToTray(); else Arrange(); };
-        FormClosing += OnClosing;
         skin.NavPerformance.Click += delegate { UpdatePerfSubscription(); };
         ((System.Windows.FrameworkElement)skin.View.FindName("PerformanceView")).IsVisibleChanged += delegate { UpdatePerfSubscription(); };
         skin.PerfContinue.Click += delegate { UpdatePerfSubscription(); };
-        VisibleChanged += delegate {
-            UpdatePerfSubscription();
-            if (Visible && !closing && !preview) skin.PrepareLibrary();
-        };
-        perfTimer.Tick += delegate { RefreshPerformance(); };
-        Shown += async delegate {
-            if (preview) return;
-            if (leagueAutoLaunch) await UpdateAutoLaunch(null);
-            else {
-                StartupNotification.Notify(this, false, false);
-                CheckVersion(false);
-                await Task.WhenAll(CheckAndStart(false), UpdateAutoLaunch(null, null, true));
-            }
-        };
-        SetScreen("checking"); Arrange();
-        RefreshDataLabel(null);
+        ApplyScreen(screen);
+        if (running && screen=="ready") UpdateGameState((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
+        if (lastVersion!=null) skin.ShowVersionResult(lastVersion, false);
+        RefreshDataView(null,lastDataError);
     }
     internal void BeginBackgroundLaunch() {
         leagueAutoLaunch = true;
@@ -407,14 +462,29 @@ internal sealed class AssistantWindow : Form {
         }
         if (checkingVersion) return;
         checkingVersion = true;
-        string label = skin.VersionLabel;
-        var result = await Task.Run(() => AssistantUpdate.Inspect(label));
-        checkingVersion = false;
+        var release = (AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(
+            Assembly.GetExecutingAssembly(), typeof(AssemblyInformationalVersionAttribute));
+        string label = release == null ? null : release.InformationalVersion;
+        var attempts = new List<string>();
+        AssistantUpdate.Result result;
+        try {
+            result = await Task.Run(() => AssistantUpdate.InspectWithLog(label, attempts.Add));
+        } catch (Exception error) {
+            attempts.Add(error.GetType().Name);
+            result = new AssistantUpdate.Result(AssistantUpdate.Failure(error), null, true);
+        } finally { checkingVersion = false; }
         if (closing || exitRequested || IsDisposed) return;
-        Program.Log("assistant update " + (manualVersionCheck ? "manual" : "startup") + " " + label + " | " + result.Message);
-        skin.ShowVersionResult(result, manualVersionCheck);
-        pendingRelease = manualVersionCheck ? null : result.Available;
+        Program.Log("assistant update " + (manualVersionCheck ? "manual" : "startup") + " " + label + " | " +
+            result.Message.Replace('\n',' ') + " | " + String.Join(" ",attempts));
+        ApplyVersionResult(result, manualVersionCheck);
         manualVersionCheck = false;
+    }
+    void ApplyVersionResult(AssistantUpdate.Result result, bool manual) {
+        if (!result.Failed) {
+            lastVersion = result;
+            pendingRelease = manual ? null : result.Available;
+        }
+        if (skin != null) skin.ShowVersionResult(result, manual);
     }
     void RefreshReleaseNotice() {
         if (gamePresent || dataUpdateBlocked || (clientPresent && (busy || (running && screen != "ready")))) {
@@ -422,7 +492,10 @@ internal sealed class AssistantWindow : Form {
             return;
         }
         if (pendingRelease == null || StartupNotification.IsShowing) return;
-        StartupNotification.NotifyRelease(this, pendingRelease, skin.VisitRelease);
+        StartupNotification.NotifyRelease(this, pendingRelease, delegate {
+            if (skin != null) skin.VisitRelease();
+            else if (!LeagueSkin.OpenRelease()) Program.Log("release: browser unavailable");
+        });
         pendingRelease = null;
     }
     internal void OnClientExited() {
@@ -490,89 +563,17 @@ internal sealed class AssistantWindow : Form {
             }
         }
     }
-    internal static Font UiFont(float size, FontStyle weight) {
-        if (uiFonts.Families.Length > 0) return new Font(uiFonts.Families[0], size * 96f / 72f, weight, GraphicsUnit.Pixel);
-        return new Font("Microsoft YaHei UI", size * 96f / 72f, weight, GraphicsUnit.Pixel);
-    }
-    static System.Drawing.Text.PrivateFontCollection LoadUiFonts() {
-        var fonts = new System.Drawing.Text.PrivateFontCollection();
-        foreach (string name in new string[] { "DesktopUI-Regular.ttf", "DesktopUI-Semibold.ttf" }) {
-            string path = Path.Combine(Program.Bundle, @"resources\desktop", name);
-            if (File.Exists(path)) fonts.AddFontFile(path);
-        }
-        return fonts;
-    }
     internal static double ContentScale(double logicalWidth, double logicalHeight) {
         return Math.Min(logicalWidth / DesignWidth, logicalHeight / DesignHeight);
     }
-    internal static Size WindowSize(Rectangle work, double dpiScale, Size client = default(Size)) {
-        bool useClient = client.Width > 0 && client.Height > 0;
-        // The League client is measured in physical pixels. Apply DPI only to the fallback.
-        double width = (useClient ? client.Width : DesignWidth * dpiScale) * DesktopScale;
-        double height = (useClient ? client.Height : DesignHeight * dpiScale) * DesktopScale;
-        int margin = useClient ? 0 : (int)Math.Round(48 * dpiScale);
+    internal static Size WindowSize(Rectangle work, double dpiScale) {
+        // Choose physical pixels once. On a small display fit the whole window at startup.
+        double width = DesignWidth * dpiScale * DesktopScale;
+        double height = DesignHeight * dpiScale * DesktopScale;
+        int margin = (int)Math.Round(48 * dpiScale);
         int roomX = Math.Max(1, work.Width - margin), roomY = Math.Max(1, work.Height - margin);
         double fit = Math.Min(1.0, Math.Min(roomX / width, roomY / height));
         return new Size(Math.Max(1, (int)Math.Round(width * fit)), Math.Max(1, (int)Math.Round(height * fit)));
-    }
-    static Size ReadClientSize(IntPtr window, uint expectedPid) {
-        TrayNative.Rect bounds;
-        uint actualPid;
-        if (window == IntPtr.Zero || !TrayNative.IsWindowVisible(window) || Native.IsIconic(window)
-            || Native.GetWindowThreadProcessId(window, out actualPid) == 0 || expectedPid != actualPid
-            || !Native.GetClientRect(window, out bounds)) return Size.Empty;
-        Size size = bounds.DrawingRect.Size;
-        return size.Width >= 500 && size.Height >= 300 ? size : Size.Empty;
-    }
-    Size LeagueClientSize() {
-        Size cached = ReadClientSize(leagueClient, leagueClientPid);
-        if (!cached.IsEmpty) return cached;
-        leagueClient = IntPtr.Zero;
-        // Only the launcher client owns this size. Game, WeGame and overlay
-        // windows may be larger or fullscreen and are separate surfaces.
-        foreach (string name in new[] {"LeagueClientUx", "LeagueClientUxRender"}) {
-            var owners = new HashSet<uint>();
-            foreach (var process in Process.GetProcessesByName(name))
-                using (process) { owners.Add((uint)process.Id); }
-            if (owners.Count == 0) continue;
-            long bestArea = 0;
-            TrayNative.EnumWindows(delegate(IntPtr window, IntPtr arg) {
-                uint pid;
-                if (Native.GetWindowThreadProcessId(window, out pid) == 0 || !owners.Contains(pid)
-                    || Native.GetWindow(window, 4) != IntPtr.Zero) return true;
-                Size candidate = ReadClientSize(window, pid);
-                long area = (long)candidate.Width * candidate.Height;
-                if (area > bestArea) {
-                    cached = candidate; bestArea = area; leagueClient = window; leagueClientPid = pid;
-                }
-                return true;
-            }, IntPtr.Zero);
-            if (!cached.IsEmpty) break;
-        }
-        return cached;
-    }
-    void RefreshFrame() {
-        nextFrameCheck = DateTime.UtcNow.AddSeconds(3);
-        if (preview || !IsHandleCreated) return;
-        Screen monitor = Screen.FromHandle(Handle);
-        Rectangle work = monitor.WorkingArea;
-        Size client = LeagueClientSize();
-        double dpi = MonitorScale(monitor);
-        Size target = WindowSize(work, dpi, client);
-        if (ClientSize != target || !work.IntersectsWith(Bounds)) {
-            int left = Math.Max(work.Left, Math.Min(Left, work.Right - target.Width));
-            int top = Math.Max(work.Top, Math.Min(Top, work.Bottom - target.Height));
-            Bounds = new Rectangle(new Point(left, top), target);
-        }
-        RecordFrame(client, ClientSize, dpi);
-    }
-    void RecordFrame(Size client, Size target, double dpi) {
-        if (preview) return;
-        string source = client.IsEmpty ? "fallback" : "LeagueClient " + client.Width + "x" + client.Height;
-        string measurement = source + " -> " + target.Width + "x" + target.Height + " px, DPI " + Math.Round(dpi * 96);
-        if (measurement == lastFrameMeasurement) return;
-        Program.Log("desktop frame: " + measurement);
-        lastFrameMeasurement = measurement;
     }
     static double MonitorScale(Screen screen) {
         try {
@@ -582,68 +583,89 @@ internal sealed class AssistantWindow : Form {
         } catch(DllNotFoundException){}catch(EntryPointNotFoundException){}
         return TrayNative.SystemScale();
     }
-    void Arrange() { }
+    protected override void SetClientSizeCore(int width, int height) {
+        // WinForms caches the requested client size even when the outer bounds are locked.
+        if (!fixedFrame.IsEmpty) { width = fixedFrame.Width; height = fixedFrame.Height; }
+        base.SetClientSizeCore(width, height);
+    }
     protected override void WndProc(ref Message message) {
-        // PerMonitorV2 already provides the correctly sized physical rectangle.
-        if(message.Msg==0x02E0&&message.LParam!=IntPtr.Zero) {
-            var bounds=(TrayNative.Rect)Marshal.PtrToStructure(message.LParam,typeof(TrayNative.Rect));
-            base.WndProc(ref message);Bounds=bounds.DrawingRect;
-            if (Visible && !closing && WindowState == FormWindowState.Normal) RefreshFrame();
+        const int WM_SYSCOMMAND = 0x0112, WM_NCLBUTTONDBLCLK = 0x00A3, WM_DPICHANGED = 0x02E0;
+        const int SC_SIZE = 0xF000, SC_MAXIMIZE = 0xF030, HTCAPTION = 2;
+        int command = (int)(message.WParam.ToInt64() & 0xFFF0);
+        if ((message.Msg == WM_SYSCOMMAND && (command == SC_SIZE || command == SC_MAXIMIZE)) ||
+            (message.Msg == WM_NCLBUTTONDBLCLK && message.WParam.ToInt64() == HTCAPTION)) {
+            message.Result = IntPtr.Zero;
             return;
         }
         base.WndProc(ref message);
+        // Let the embedded WPF view refresh its DPI without adopting a new frame size.
+        if (message.Msg == WM_DPICHANGED && !fixedFrame.IsEmpty) {
+            MinimumSize = MaximumSize = fixedFrame;
+            if (Size != fixedFrame) Size = fixedFrame;
+        }
     }
 
     internal void SetScreen(string value) {
-        screen = value; primary.Enabled = true; skin.Status(value, environment != null && environment.ready); settings.Visible = false;
-        skin.CanPause(!busy && (running || paused));
+        screen = value;
+        if (!preview && !closing) RefreshProcessPresence((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
+        if (value!="ready") matchConfirmed=false;
+        ApplyScreen(screen);
+    }
+    void ApplyScreen(string value) {
+        string detail, action;
+        bool showSettings = false;
         switch (value) {
             case "ready":
-                title.Text = ConnectionLabel(null,false,false,false); description.Text = "";
-                primary.Text = "收起到托盘"; break;
+                currentTitle = ConnectionLabel(null,false,!preview && clientPresent,!preview && gamePresent); detail = "";
+                action = "收起到托盘"; break;
             case "paused":
-                title.Text = "助手已暂停"; description.Text = "继续运行后会自动识别选人和对局。";
-                primary.Text = "继续运行"; break;
+                currentTitle = "助手已暂停"; detail = "继续运行后会自动识别选人和对局。";
+                action = "继续运行"; break;
             case "missing": case "cancelled": case "denied": case "download": case "failed":
-                title.Text = value == "missing" ? "需要安装中文识别" : value == "download" ? "下载未完成" : value == "cancelled" ? "安装已取消" : "识别尚未就绪";
-                description.Text = value == "missing" ? "由 Windows 下载简体中文识别组件。" : "确认网络和系统权限后可以重试。";
-                primary.Text = "安装中文识别"; settings.Visible = true; break;
+                currentTitle = value == "missing" ? "需要安装中文识别" : value == "download" ? "下载未完成" : value == "cancelled" ? "安装已取消" : "识别尚未就绪";
+                detail = value == "missing" ? "由 Windows 下载简体中文识别组件。" : "确认网络和系统权限后可以重试。";
+                action = "安装中文识别"; showSettings = true; break;
             case "policy": case "restart":
-                title.Text = value == "restart" ? "等待系统重启" : "下载受到限制";
-                description.Text = value == "restart" ? "重启后重新打开助手即可。" : "请在 Windows 设置中检查语言组件。";
-                primary.Text = "重新检测"; settings.Visible = true; break;
+                currentTitle = value == "restart" ? "等待系统重启" : "下载受到限制";
+                detail = value == "restart" ? "重启后重新打开助手即可。" : "请在 Windows 设置中检查语言组件。";
+                action = "重新检测"; showSettings = true; break;
             case "installing":
-                title.Text = "正在安装中文识别"; description.Text = "请确认 Windows 权限提示，安装后自动继续。";
-                primary.Text = "收起到托盘"; break;
+                currentTitle = "正在安装中文识别"; detail = "请确认 Windows 权限提示，安装后自动继续。";
+                action = "收起到托盘"; break;
             case "starting": case "recovering":
-                title.Text = value == "starting" ? "正在启动助手" : "正在恢复运行";
-                description.Text = "正在准备识别与游戏内面板。";
-                primary.Text = "收起到托盘"; break;
+                currentTitle = value == "starting" ? "正在启动助手" : "正在恢复运行";
+                detail = "正在准备识别与游戏内面板。";
+                action = "收起到托盘"; break;
             case "stopping":
-                title.Text = "正在退出"; description.Text = "正在关闭识别与游戏内面板。";
-                primary.Text = "正在停止…"; primary.Enabled = false; break;
+                currentTitle = "正在退出"; detail = "正在关闭识别与游戏内面板。";
+                action = "正在停止…"; break;
             case "runtime-error":
-                title.Text = "推荐服务未能运行";
-                description.Text = "请重新启动推荐服务。";
-                primary.Text = "重新启动推荐"; break;
+                currentTitle = "推荐服务未能运行";
+                detail = "请重新启动推荐服务。";
+                action = "重新启动推荐"; break;
             case "error":
-                title.Text = "启动检查未完成";
-                description.Text = "暂时无法确认运行环境，可重新检查。";
-                primary.Text = "重新检测"; break;
+                currentTitle = "启动检查未完成";
+                detail = "暂时无法确认运行环境，可重新检查。";
+                action = "重新检测"; break;
             default:
-                title.Text = "正在检测环境"; description.Text = "检测完成后将自动开始运行。";
-                primary.Text = "收起到托盘"; break;
+                currentTitle = "正在检测环境"; detail = "检测完成后将自动开始运行。";
+                action = "收起到托盘"; break;
         }
-        if (!preview && !closing) {
-            RefreshProcessPresence((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds);
-            if (value=="ready") title.Text=ConnectionLabel(null,false,clientPresent,gamePresent);
+        if (skin != null) {
+            skin.Status(value, environment != null && environment.ready);
+            skin.CanPause(!busy && (running || paused));
+            skin.Primary.Enabled = value!="stopping";
+            skin.Primary.Text = action;
+            skin.Description.Text = detail;
+            skin.Settings.Visible = showSettings;
+            if (value!="ready") skin.SetHero(null);
         }
-        if (value!="ready") {
-            matchConfirmed=false;
-            skin.SetHero(null);
-        }
-        tray.Text = "海斗小抄 · " + title.Text;
-        trayMenu.SetState(title.Text,paused,!busy&&(running||paused),value=="ready");
+        UpdateCaption();
+    }
+    void UpdateCaption() {
+        if (skin!=null) skin.Title.Text=currentTitle;
+        tray.Text = "海斗小抄 · " + currentTitle;
+        if (trayMenu!=null) trayMenu.SetState(currentTitle,paused,!busy&&(running||paused),screen=="ready");
     }
     async void PrimaryAction() {
         if (closing) return;
@@ -672,7 +694,10 @@ internal sealed class AssistantWindow : Form {
                 using (var process = install ? Process.Start(Program.PythonCommand("desktop_backend.py", args)) : job.Start(Program.PythonCommand("desktop_backend.py", args))) {
                     if (install) process.WaitForExit();
                     else if (!process.WaitForExit(65000)) { process.Kill(); throw new TimeoutException("环境检查超时"); }
-                    return Program.ReadJson<CheckResult>(report);
+                    var check = Program.ReadJson<CheckResult>(report);
+                    if (check != null && check.timingsMs != null)
+                        Program.Log("environment check ms: " + check.timingsMs);
+                    return check;
                 }
             });
         } catch (Exception error) { Program.Log("check: " + error.Message); result = new CheckResult { state = "error" }; }
@@ -878,21 +903,50 @@ internal sealed class AssistantWindow : Form {
         string zh;return heroLabels.TryGetValue(raw,out zh)?zh:raw;
     }
     sealed class HeroName { public string zh {get;set;} public int id {get;set;} }
+    // Called from the UI timer. Only the last JSON line matters, and several
+    // ticks can see the same heartbeat. Avoid decoding the whole tail to UTF-16.
+    readonly byte[] stateTail=new byte[16384];
+    readonly byte[] lastStateLine=new byte[16384];
+    readonly DataContractJsonSerializer stateReader=new DataContractJsonSerializer(typeof(GameState));
+    int lastStateLength;
+    GameState lastState;
+    internal GameState ReadLatestState(string path) {
+        int end=0;
+        using (var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,1)) {
+            long length=stream.Length;
+            int count=(int)Math.Min(length,stateTail.Length);
+            stream.Position=length-count;
+            while(end<count) {
+                int n=stream.Read(stateTail,end,count-end);
+                if(n==0) return null; // File rotated or truncated during this tick.
+                end+=n;
+            }
+        }
+        while(end>0 && (stateTail[end-1]==10 || stateTail[end-1]==13 || stateTail[end-1]==32 || stateTail[end-1]==9)) --end;
+        if(end==0 || stateTail[end-1]!='}') return null;
+        int start=end;
+        while(start>0 && stateTail[start-1]!=10) --start;
+        if(end-start>=3 && stateTail[start]==0xef && stateTail[start+1]==0xbb && stateTail[start+2]==0xbf) start+=3;
+        int size=end-start;
+        if(lastState!=null && size==lastStateLength) {
+            int i=0;
+            while(i<size && stateTail[start+i]==lastStateLine[i]) ++i;
+            if(i==size) return lastState;
+        }
+        using(var memory=new MemoryStream(stateTail,start,size,false)) {
+            var state=(GameState)stateReader.ReadObject(memory);
+            Buffer.BlockCopy(stateTail,start,lastStateLine,0,size);
+            lastStateLength=size;
+            lastState=state;
+            return state;
+        }
+    }
     void UpdateGameState(double now) {
         RefreshProcessPresence(now);
         if (!running || screen!="ready") return;
         GameState state=null;
-        try {
-            using (var stream = new FileStream(Path.Combine(Program.Output,"states.jsonl"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
-                stream.Seek(Math.Max(0,stream.Length-16384),SeekOrigin.Begin);
-                using (var reader = new StreamReader(stream,Encoding.UTF8)) {
-                    string all=reader.ReadToEnd().TrimEnd();int last=all.LastIndexOf('\n');
-                    using(var memory=new MemoryStream(Encoding.UTF8.GetBytes(last<0?all:all.Substring(last+1)))) {
-                        state=(GameState)new DataContractJsonSerializer(typeof(GameState)).ReadObject(memory);
-                    }
-                }
-            }
-        } catch(IOException) { } catch(UnauthorizedAccessException) { } catch(SerializationException) { }
+        try { state=ReadLatestState(Path.Combine(Program.Output,"states.jsonl")); }
+        catch(IOException) { } catch(UnauthorizedAccessException) { } catch(SerializationException) { } catch(XmlException) { }
         // The event file is append-only across restarts. Exclude the previous run.
         bool fresh=state!=null && now>=state.wall && now-state.wall<15
             && state.wall>=(startedAt-new DateTime(1970,1,1)).TotalSeconds;
@@ -904,13 +958,12 @@ internal sealed class AssistantWindow : Form {
         // A brief loss of data is not a second loading screen in the same match.
         if (!gamePresent || lobby || raw=="loading") matchConfirmed=false;
         else if (live) matchConfirmed=true;
-        title.Text=ConnectionLabel(matchConfirmed ? "in_game" : raw, fresh || matchConfirmed,
+        currentTitle=ConnectionLabel(matchConfirmed ? "in_game" : raw, fresh || matchConfirmed,
                                    clientPresent, gamePresent && !lobby);
         bool showHero=!lobby && ((live && gamePresent) || (loading && (clientPresent || gamePresent))
                                 || (raw=="champ_select" && clientPresent && !gamePresent));
-        skin.SetHero(showHero ? HeroLabel(state.hero) : null);
-        tray.Text="海斗小抄 · "+title.Text;
-        trayMenu.SetState(title.Text,paused,!busy,true);
+        if (skin!=null) skin.SetHero(showHero ? HeroLabel(state.hero) : null);
+        UpdateCaption();
     }
     static int WaitForDataUpdate(Process process) {
         // OwnedJob returns a process found by PID. Keep its handle open before it exits
@@ -922,6 +975,15 @@ internal sealed class AssistantWindow : Form {
         }
         return process.ExitCode;
     }
+    internal static DataUpdateStatus ReadSyncStatus(int exitCode, Func<DataUpdateStatus> read) {
+        // A second instance owns the lock. Its last success is not our result.
+        if (exitCode == 75) return null;
+        if (exitCode == 0 || exitCode == 1) {
+            var status = read();
+            if (status != null && (exitCode == 0 || status.state == "kept-previous")) return status;
+        }
+        throw new IOException("未取得本次数据检查结果");
+    }
     async void MaybeUpdateData() {
         if(updatingData||DateTime.UtcNow<nextDataCheck)return;
         nextDataCheck=DateTime.UtcNow.AddMinutes(1);
@@ -932,18 +994,21 @@ internal sealed class AssistantWindow : Form {
             var result=await Task.Run(delegate {
                 using(var process=job.Start(Program.PythonCommand("data_update.py",""))) {
                     int exitCode=WaitForDataUpdate(process);
-                    var status=Program.ReadJson<DataUpdateStatus>(Path.Combine(Program.Profile,@"data-updates-v2\status.json"));
-                    if(status==null || (exitCode!=0 && !(exitCode==1 && status.state=="kept-previous")))
-                        throw new IOException("未取得本次数据检查结果");
-                    return status;
+                    return ReadSyncStatus(exitCode, () => Program.ReadJson<DataUpdateStatus>(
+                        Path.Combine(Program.Profile,@"data-updates-v2\status.json")));
                 }
             });
             if(closing||IsDisposed)return;
+            if(result==null) {
+                nextDataCheck=DateTime.UtcNow.AddMinutes(1);
+                Program.Log("data update: sync already running");
+                return;
+            }
             double now=(DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds;
             nextDataCheck=DateTime.UtcNow.AddSeconds(result.state=="pending-idle"||result.state=="deferred-game"?60:Math.Max(60,Math.Min(900,result.nextCheck-now)));
             RefreshDataLabel(result);
             received=true;
-            skin.RefreshBook();
+            if (skin!=null) skin.RefreshBook();
             if(result.error!=null)Program.Log("data update kept previous: "+result.error);
         } catch(Exception error) {
             Program.Log("data update: "+error.Message);
@@ -961,6 +1026,8 @@ internal sealed class AssistantWindow : Form {
         RefreshDataView(status,null);
     }
     void RefreshDataView(DataUpdateStatus status,Exception checkError) {
+        lastDataError=checkError;
+        if (skin==null) return;
         try {
             var meta=Program.ReadJson<DataMetaRoot>(Path.Combine(Program.Bundle,@"mvp\data\winrate.json")).meta;
             if(status==null) {
@@ -999,6 +1066,11 @@ internal sealed class AssistantWindow : Form {
                 bool timeout=checkError is TimeoutException || error.IndexOf("timed out",StringComparison.OrdinalIgnoreCase)>=0;
                 result=timeout?"检查超时":"检查失败";
                 string reason=timeout?"未在规定时间内收到结果。":
+                    error.StartsWith("network: TLS",StringComparison.Ordinal)?"未能建立安全连接。":
+                    error.StartsWith("network: API cooldown",StringComparison.Ordinal)?"GitHub 备用接口仍在限流。":
+                    error.StartsWith("network: HTTP 429",StringComparison.Ordinal)?"GitHub 请求次数已达上限。":
+                    error.StartsWith("network: HTTP 403",StringComparison.Ordinal)?"GitHub 暂时拒绝了数据请求。":
+                    error.StartsWith("network:",StringComparison.Ordinal)?"未能从 GitHub 读取数据。":
                     error.Contains("latest.json") && error.Contains("No such file")?"未找到更新目录中的数据清单。":
                     error.Contains("older")?"更新源的数据早于当前数据。":
                     error.Contains("hash mismatch")?"新版数据未通过完整性检查。":"未能确认是否有新版。";
@@ -1058,13 +1130,18 @@ internal sealed class AssistantWindow : Form {
     }
     void HideToTray() {
         if (closing || preview) return;
-        Hide(); ShowInTaskbar = false; tray.Text = "海斗小抄 · " + title.Text;
+        Hide(); ShowInTaskbar = false; tray.Text = "海斗小抄 · " + currentTitle;
     }
     internal void RestoreWindow() {
         if (closing) return;
         
+        EnsureSurface();
         ShowInTaskbar = true; Show(); WindowState = FormWindowState.Normal;
-        RefreshFrame();
+        // A disconnected monitor may leave the title bar out of reach.
+        Rectangle work = Screen.FromRectangle(Bounds).WorkingArea;
+        if (!work.IntersectsWith(new Rectangle(Left, Top, Width, 32)))
+            Location = new Point(work.Left + Math.Max(0, (work.Width - Width) / 2),
+                                 work.Top + Math.Max(0, (work.Height - Height) / 2));
         Native.ShowWindow(Handle, 9); Native.SetForegroundWindow(Handle); Activate();
     }
     async Task TogglePause() {
@@ -1165,6 +1242,7 @@ internal sealed class AssistantWindow : Form {
     }
     void UpdatePerfSubscription() {
         if(preview || closing || IsDisposed || Disposing) return;
+        if(skin==null) return;
         if((Visible && skin.CurrentPage=="performance") || skin.PerfContinue.IsChecked==true) {
             perfTimer.Start();
             RefreshPerformance();
@@ -1218,7 +1296,8 @@ internal sealed class AssistantWindow : Form {
             perfTimer.Dispose(); perfJob.Dispose(); if(perfWorker!=null) perfWorker.Dispose();
             job.Dispose(); pulse.Dispose(); tray.Visible = false;
             if (tray.ContextMenuStrip != null) tray.ContextMenuStrip.Dispose();
-            trayMenu.Dispose(); tray.Dispose(); tips.Dispose();
+            if (trayMenu!=null) trayMenu.Dispose();
+            tray.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -1344,10 +1423,6 @@ internal sealed class ShortcutSettings {
     }
 }
 internal static class Native {
-    [DllImport("user32.dll")] internal static extern bool GetClientRect(IntPtr window, out TrayNative.Rect rect);
-    [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr window);
-    [DllImport("user32.dll")] internal static extern IntPtr GetWindow(IntPtr window, uint command);
-    [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("shcore.dll")] internal static extern int GetDpiForMonitor(IntPtr monitor,int type,out uint x,out uint y);
     [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] internal static extern bool SetProcessDpiAwarenessContext(IntPtr context);

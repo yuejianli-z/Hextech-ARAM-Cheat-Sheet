@@ -8,11 +8,19 @@
 规则: 经原生卡框确认的精确三卡立即输出；模糊匹配两帧投票，缺卡最多等三帧后保留空位;
 之后只有候选变化 (刷新卡牌, 或之前漏读的卡位读到了) 才再给一次。窗口关闭后清空。
 """
-import sys, os, json, time, ssl, argparse, subprocess, urllib.request
+import sys, os, json, time, argparse, subprocess
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
+from pathlib import Path
 from contextlib import closing, suppress
-from perf_runtime import Metrics
-METRICS=Metrics('advisor')
+from perf_runtime import HEAVY_WORK, Metrics
+
+
+@cache
+def _metrics():
+    # The HUD only imports paths. Register the exit flush when advisor work starts.
+    return Metrics('advisor')
+
 
 for _s in (sys.stdout, sys.stderr):      # pythonw 下 stdout 是 None, 不能直接 reconfigure
     if _s is not None:
@@ -25,11 +33,11 @@ MVP = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from popup_state import PopupStateMachine, OPEN
 from window_vote import split_popups, slot_votes, observed_slots
+from game_states import fetch_player
 
-from runtime_paths import OUT as _OUT, node_executable
+from runtime_paths import OUT as _OUT, PROBE, node_executable
 OUT = str(_OUT)
 LOG, ADVICE, STOP = OUT + '/slot-log.jsonl', OUT + '/advice.jsonl', OUT + '/STOP'
-CTX = ssl._create_unverified_context()
 
 
 def hero_from_live(live, heroes):
@@ -37,7 +45,7 @@ def hero_from_live(live, heroes):
     先用 rawChampionName 末段 (英文别名) 对 heroes[].alias, 再用中文名对 heroes[].name。"""
     try:
         me_id = live['activePlayer']['riotId']
-        me = next(p for p in live['allPlayers'] if p['riotId'] == me_id)
+        me = next(p for p in live['allPlayers'] if p.get('riotId') == me_id)
     except (KeyError, StopIteration, TypeError):
         return None, None
     alias = (me.get('rawChampionName') or '').split('_')[-1].lower()
@@ -125,15 +133,21 @@ class Advisor:
 
 
 def fetch_live():
-    try:
-        with urllib.request.urlopen('https://127.0.0.1:2999/liveclientdata/allgamedata', context=CTX, timeout=2) as r:
-            return json.loads(r.read().decode('utf-8'))
-    except Exception:
+    return fetch_player()[0]
+
+
+def _offer_player(live):
+    """Keep only the local hero identity and fields consumed by held.js."""
+    riot_id = live['activePlayer']['riotId']
+    player = next((p for p in live['allPlayers'] if p.get('riotId') == riot_id), None)
+    if player is None:
         return None
+    own = {k:player[k] for k in ('riotId', 'championName', 'rawChampionName', 'summonerSpells') if k in player}
+    return {'activePlayer':{'riotId':riot_id}, 'allPlayers':[own]}
 
 
 class OfferWorker:
-    """A single synchronous request at a time, with a bounded pipe round trip."""
+    """One read-only statistics process per match and snapshot. Never reuse results."""
     def __init__(self):
         self.process = self.executor = self.key = None
 
@@ -164,21 +178,28 @@ class OfferWorker:
     def query(self, key, payload):
         try:
             return self._query(key, payload)
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
             self.close()
-            METRICS.count('recommendation_worker_retry')
+            _metrics().count('recommendation_worker_retry')
             return None
 
-    def _query(self, key, payload):
+    def prepare(self, key):
+        # Node loads the tables before reading stdin. No synthetic offer or
+        # player data is needed to start the load in parallel with the game.
         if self.key != key or self.process is None or self.process.poll() is not None:
             self.close()
-            self.process = subprocess.Popen(
-                [node_executable(), os.path.join(MVP, 'advise.js'), '--offer'],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW)
+            with _metrics().span('recommendation_spawn'):
+                self.process = subprocess.Popen(
+                    [node_executable(), '--optimize-for-size', os.path.join(MVP, 'advise.js'), '--offer'],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
             self.key = key
             self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='advisor-pipe')
-        return self.executor.submit(self._exchange, self.process, payload).result(timeout=2.)
+
+    def _query(self, key, payload):
+        self.prepare(key)
+        with _metrics().span('recommendation_exchange'):
+            return self.executor.submit(self._exchange, self.process, payload).result(timeout=2.)
 
 
 def make_advise_fn(worker=None):
@@ -191,21 +212,26 @@ def make_advise_fn(worker=None):
         if scope != cache.get('scope'):
             cache.clear()
             cache['scope'] = scope
-        live = fetch_live()
+        with _metrics().span('recommendation_live'):
+            live = fetch_live()
         if live is not None:
-            cache['live'] = live
+            cache['live'] = _offer_player(live)
         live = cache.get('live')
         hero_id, hero_name = hero_from_live(live, heroes) if live else (None, None)
         inp = {'heroId': hero_id, 'slots': req['slots'], 'liveData': live,
                'riotId': live['activePlayer']['riotId'] if live else None}
         # CREATE_NO_WINDOW: 后台没有控制台时, 子进程否则会弹出一个控制台窗口并抢走焦点
-        with METRICS.span('recommendation_node'):
+        with _metrics().span('recommendation_node'):
             payload = json.dumps(inp, ensure_ascii=False).encode('utf8')
-            res = worker.query((scope, hero_id), payload) if worker and scope else None
+            # Only immutable tables survive a change of offer. The full scope
+            # (including offer id) still invalidates the live player fallback.
+            res = worker.query(scope[1:], payload) if worker and scope else None
             if res is None:
+                # Live observations repeat on the next heartbeat. A stalled
+                # one-shot fallback must not block a new hand for 20 seconds.
                 p = subprocess.run([node_executable(), os.path.join(MVP, 'advise.js')],
                                    input=payload, creationflags=subprocess.CREATE_NO_WINDOW,
-                                   capture_output=True, timeout=20)
+                                   capture_output=True, timeout=2. if worker and scope else 20)
                 if p.returncode != 0:
                     return {'gt': req['gt'], 'lv': req['lv'],
                             'error': p.stderr.decode('utf8', errors='replace').strip()[-300:]}
@@ -213,7 +239,7 @@ def make_advise_fn(worker=None):
         res.update({'gt':req['gt'],'lv':req['lv'],'hero':hero_name,'heroId':hero_id,'slots':req['slots'],
                     'capturedAt':req.get('capturedAt'),'advisedAt':round(time.time(),3)})
         if isinstance(req.get('capturedAt'),(int,float)) and time.time()>=req['capturedAt']:
-            METRICS.record('capture_to_advice',time.time()-req['capturedAt'])
+            _metrics().record('capture_to_advice',time.time()-req['capturedAt'])
         return res
 
     return advise
@@ -409,18 +435,86 @@ class ObservedOffers:
                     headliner=row.get('headliner'), choiceReason=row.get('choiceReason'))
 
 
+def stats_revision():
+    # This key only evicts the worker. The worker itself selects and validates
+    # its immutable tables in data-snapshot.js, including cache fallback. Avoid
+    # parsing every hero and checking every icon a second time in this process.
+    folder = PROBE / 'data-updates-v2'
+    def stamp(path):
+        try:
+            stat = path.stat()
+            return stat.st_mtime_ns, stat.st_size, stat.st_ino
+        except OSError:
+            return None
+    try:
+        reviews = tuple(sorted((file.name, stamp(file)) for file in
+                               (folder / 'period-reviews').glob('*.json')))
+    except OSError:
+        reviews = ()
+    return (stamp(folder / 'active.json'), stamp(folder / 'previous.json'),
+            stamp(Path(MVP) / 'data' / 'previous-period.json'), reviews)
+
+
+class MatchAdvisor:
+    """Keep the calculator hot while the detector is reporting this match."""
+    SILENCE_LIMIT = 75.  # Detector heartbeats are normally five seconds apart.
+
+    def __init__(self, worker, advise):
+        self.worker = worker
+        self.offers = ObservedOffers(advise)
+        self.last_seen = None
+
+    def end(self):
+        self.offers.reset()
+        self.worker.close()
+        self.last_seen = None
+
+    def idle(self, now):
+        if self.worker.process is not None and (self.last_seen is None
+                or now - self.last_seen >= self.SILENCE_LIMIT or not HEAVY_WORK.allow()):
+            self.worker.close()
+
+    def observe(self, row, now, *, replay=False):
+        event = row.get('event')
+        if event == 'game_ready':
+            if replay or row.get('gameMode') != 'KIWI':
+                return
+            self.end()
+        elif event != 'choice_observation':
+            if row.get('gameMode') == 'KIWI':
+                self.last_seen = now
+            return
+        self.last_seen = now
+        if event == 'choice_observation' and (row.get('state') != OPEN or row.get('choiceKind') == 'stat_shard'):
+            self.offers.reset()
+            return
+        revision = stats_revision()
+        # An empty observation is also an opportunity to overlap initialization
+        # with OCR after the assistant restarts in the middle of a match.
+        if event == 'game_ready' or not any(row.get('visible_slots') or ()):
+            if not replay and HEAVY_WORK.allow() and (event == 'game_ready' or row.get('offerId')):
+                try:
+                    self.worker.prepare((row.get('champion'), revision))
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    self.worker.close()
+                    _metrics().count('recommendation_prepare_failed')
+            if event == 'game_ready':
+                return
+        return self.offers.feed(row, revision)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--replay', action='store_true')
     a = ap.parse_args()
+    metrics = _metrics()
     worker = OfferWorker()
     advise = make_advise_fn(worker)
     adv = Advisor(advise)
     publisher = ChoicePublisher()
-    observations = ObservedOffers(advise, worker.close)
+    match = MatchAdvisor(worker, advise)
     native = False
     active_offer_until = 0.
-    from data_snapshot import resolve, revision, period_revision
 
     def write(obj):
         with open(ADVICE, 'a', encoding='utf-8') as g:
@@ -431,28 +525,28 @@ def main():
             f.seek(0, os.SEEK_END)
             print('实时顾问已启动, 等待弹窗...', flush=True)
         while not os.path.exists(STOP):
-            METRICS.flush()
+            metrics.flush()
             line = f.readline()
             if not line:
                 if a.replay:
                     break
-                if worker.process is not None and time.monotonic() >= active_offer_until:
-                    worker.close()
+                match.idle(time.monotonic())
                 time.sleep(.025 if time.monotonic() < active_offer_until else .1)
                 continue
             if not line.strip():
                 continue
             row = json.loads(line)
-            if row.get('event') == 'choice_observation':
-                native = True
+            event = row.get('event')
+            if event in ('choice_observation', 'game_ready'):
+                if event == 'choice_observation':
+                    native = True
                 if not a.replay and time.time() - row['t'] > 3:
                     continue
                 active_offer_until = time.monotonic()+3. if row.get('state') == OPEN else 0.
-                snapshot = resolve()[3]
                 try:
-                    result = observations.feed(row, (revision(), period_revision(snapshot.get('patch'))))
+                    result = match.observe(row, time.monotonic(), replay=a.replay)
                 except (OSError, ValueError, subprocess.SubprocessError):
-                    METRICS.count('observed_offer_query_failed')
+                    metrics.count('observed_offer_query_failed')
                     result = None
                 if result:
                     write(result)
@@ -460,14 +554,17 @@ def main():
             if row.get('event') == 'headliner':
                 write(dict(row,ts=time.time()))
                 continue
-            if row.get('event') == 'game_end':
-                observations.reset()
+            if event == 'game_end':
+                match.end()
                 active_offer_until = 0.
                 write({'event': 'game_end', 'ts': time.time()})
                 adv.reset()
                 publisher=ChoicePublisher()
                 continue
-            if native or not a.replay:
+            if not a.replay:
+                match.observe(row, time.monotonic())
+                continue
+            if native:
                 continue
             # Export the existing detector's state, including a cheap liveness
             # heartbeat. Publish visual replacement before calculating statistics.

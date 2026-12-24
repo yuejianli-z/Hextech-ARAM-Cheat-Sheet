@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
-from time import monotonic
+from time import monotonic, time
 from zipfile import BadZipFile
 
 import cv2
@@ -318,13 +318,44 @@ class InitialDraftCards:
         self.future = None
         self.future_offer = None
         self.log = log
+        self._focused = self._scan_start = None
+        self._reported = set()
         self.reset()
 
+    def _trace(self, stage, detail='', *, once=True):
+        if not self.log or (once and stage in self._reported):
+            return
+        self._reported.add(stage)
+        elapsed = (f' 扫描后={round((monotonic()-self._scan_start)*1000)}ms'
+                   if self._scan_start is not None else '')
+        self.log(f'初选卡 {stage} 时间={time():.3f}{elapsed}{detail}')
+
+    def note_focus(self, focused):
+        # Keep this edge detector across resets. A background preview can
+        # call reset on every tick until focus returns.
+        if focused != self._focused:
+            self._focused = focused
+            self._trace('前台' if focused else '失焦', once=False)
+
+    def note_presented(self, attached):
+        # Only record the first failure and first successful upload per batch.
+        self._trace('提交成功' if attached else '提交未成功')
+
     def reset(self):
+        if self._scan_start is not None:
+            self._trace('重置')
+        self._scan_start = None
+        self._reported.clear()
+        self._clear_readings()
+
+    def _clear_readings(self):
+        # A failed grab must revoke readings immediately. Keep the diagnostics
+        # for this batch so repeated failures do not produce a log per frame.
         self.scope = self.scene = self.painted = None
         self.offer = object()
         self.heroes = ()
         self.last_counts = None
+        self.started_at = self.frames_at = None
         self.next_probe = self.next_identify = 0.
 
     def close(self):
@@ -334,24 +365,38 @@ class InitialDraftCards:
         now = monotonic() if now is None else now
         read_titles = read_titles and not choices
         if not read_titles and len(choices) not in (2, 3):
-            self.reset()
+            if self._scan_start is None:
+                self._scan_start = monotonic()
+            self._trace('等待候选信息')
+            self._clear_readings()
             return None
         scope = (target, tuple(sorted(choices)))
         if scope != self.scope:
-            self.reset()
+            if self.scope is not None:
+                self.reset()
+            if self._scan_start is None:
+                self._scan_start = monotonic()
             self.scope = scope
+            self.started_at = now
+            self._trace('开始扫描', ' 方式=' + ('标题' if read_titles else '原画'))
         if self.future and self.future.done():
             try:
                 if self.offer is self.future_offer:
                     incoming = self.future.result()
-                    if any(incoming):
+                    matched_any = any(incoming)
+                    self._trace('收到识别结果' if matched_any else '识别未命中',
+                                f' 提交后={round((monotonic()-self._submitted_at)*1000)}ms')
+                    if matched_any:
                         previous = self.heroes or (None,)*len(incoming)
                         known = set(incoming)-{None}
                         self.heroes = tuple(new or (old if old not in known else None)
                                             for old,new in zip(previous,incoming,strict=True))
                         self.painted = None
+                        if read_titles:
+                            # The title worker may have finished after the offer closed.
+                            self.next_probe = now
             except (ValueError, RuntimeError, cv2.error):
-                pass
+                self._trace('识别失败')
             finally:
                 self.future = None
         if now >= self.next_probe:
@@ -361,18 +406,28 @@ class InitialDraftCards:
                 shot = capture().grab(box) if box else None
             except (OSError, RuntimeError, ValueError):
                 shot = None
+            if shot is None:
+                self._trace('未取得画面')
+                if read_titles:
+                    self._clear_readings()
+                    return None
             if shot is not None:
                 image = Image.frombytes('RGB', shot.size, shot.rgb).resize((CAPTURE_WIDTH, CAPTURE_HEIGHT),
                                                                            Image.Resampling.BILINEAR)
                 if read_titles:
                     frames = locate_cards(image, 3) or locate_cards(image, 2)
                     if not frames or (self.scene and len(self.scene[0])!=len(frames)):
+                        self._trace('卡框丢失' if self.scene else '等待稳定卡框')
                         self.scene = self.painted = None
                         self.heroes = ()
                         self.offer = object()
+                        self.frames_at = self.last_counts = None
+                        self.next_identify = 0.
                         return None
                 else:
                     frames = locate_cards(image, len(choices), partial=True)
+                    if not any(frames):
+                        self._trace('等待稳定卡框')
                 # Hover can change the geometry or obscure a bevel mid-transition.
                 # The already verified per-offer order and last frame survive a missed probe.
                 stable_frames = frames
@@ -386,19 +441,25 @@ class InitialDraftCards:
                     )
                 if any(stable_frames) and self.scene != (stable_frames,box):
                     self.scene, self.painted = (stable_frames,box), None
+                    if self.frames_at is None:
+                        self.frames_at = now
                 pending_slots = sum(hero is not None for hero in self.heroes) < len(frames)
                 if any(frames) and pending_slots and not self.future and now >= self.next_identify:
                     self.next_identify = now+.55
                     self.future_offer = self.offer
+                    self._submitted_at = monotonic()
                     if read_titles:
                         self.future = self.worker.submit(identify_visible_titles, image, frames)
                     else:
                         self.future = self.worker.submit(identify_offer, image, frames, choices, asset_root()/'splash')
+                    self._trace('等待标题识别' if read_titles else '等待原画匹配')
         counts = (sum(frame is not None for frame in self.scene[0]) if self.scene else 0,
                   sum(hero is not None for hero in self.heroes))
-        if self.log and counts != self.last_counts:
+        if self.log and counts != self.last_counts and any(counts):
             count = len(choices) or counts[0]
-            self.log(f'初选卡定位 {counts[0]}/{count}，英雄对位 {counts[1]}/{count}')
+            timing = (f'，等待卡框 {round((self.frames_at-self.started_at)*1000)}ms'
+                      f'，定位后 {round((now-self.frames_at)*1000)}ms' if self.frames_at is not None else '')
+            self.log(f'初选卡定位 {counts[0]}/{count}，英雄对位 {counts[1]}/{count}{timing} 时间={time():.3f}')
             self.last_counts = counts
         if not self.scene or not self.heroes:
             return None

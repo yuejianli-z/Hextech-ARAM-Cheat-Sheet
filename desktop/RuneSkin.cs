@@ -79,7 +79,8 @@ internal sealed partial class LeagueSkin {
     internal string CurrentPage { get; private set; }
     readonly Ellipse signal1, signal2;
     readonly StackPanel statusView, ocrView;
-    internal LeagueSkin() {
+    internal LeagueSkin() : this(null) { }
+    internal LeagueSkin(System.Drawing.Icon icon) {
         using (var stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Rune.skin.xaml")) {
             if (stream == null) throw new InvalidOperationException("界面资源缺失，请重新获取完整程序。");
             View = (FrameworkElement)XamlReader.Load(stream);
@@ -100,7 +101,7 @@ internal sealed partial class LeagueSkin {
         Primary = new SkinButton(Button("Primary")); Settings = new SkinButton(Button("Settings"));
         Close = Button("Close"); Minimize = Button("Minimize");
         Caption = (Grid)View.FindName("Caption");
-        AppIcon = System.Drawing.Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
+        AppIcon = icon ?? System.Drawing.Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location);
         if (AppIcon != null) {
             var logo = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
                 AppIcon.Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
@@ -180,6 +181,18 @@ internal sealed partial class LeagueSkin {
     internal void ShowVersionResult(AssistantUpdate.Result result, bool manual) {
         CheckAppUpdate.IsEnabled = true;
         var link = Button("OpenRelease");
+        if (result.Failed) {
+            // A failed retry does not revoke a release already seen in this
+            // session. Offer the fixed GitHub page even on a first manual failure.
+            if (manual) {
+                if (link.Visibility != Visibility.Visible) {
+                    link.Content = "查看发布页";
+                    link.Visibility = Visibility.Visible;
+                }
+                UpdateMessage(result.Message);
+            }
+            return;
+        }
         link.Visibility = result.Available == null ? Visibility.Collapsed : Visibility.Visible;
         if (result.Available != null) link.Content = "下载新版 " + result.Available;
         if (manual) UpdateMessage(result.Available == null ? result.Message : "");
@@ -302,6 +315,8 @@ internal sealed partial class LeagueSkin {
                 switch (row.reason) {
                     case "检查超时": return "检查失败 · 连接超时";
                     case "网络连接失败": return "检查失败 · 网络异常";
+                    case "安全连接失败": return "检查失败 · 安全连接异常";
+                    case "请求受限": return "检查失败 · 请求受限";
                     case "数据校验失败": return "更新失败 · 数据校验异常";
                     case "数据格式不兼容": return "更新失败 · 数据格式不兼容";
                     case "更新源版本较旧": return "更新失败 · 更新源版本较旧";

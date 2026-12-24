@@ -3,7 +3,7 @@ import json
 import time
 from typing import NamedTuple
 
-from choice_layout import viewport_frames
+from choice_layout import ProbeStrip, viewport_frames
 from client_playbooks import personal_revision
 from choice_square_light import DEFAULT_STYLE
 from game_playbook import match_offer, offer_rune_ids, render, route_count, _champion_routes
@@ -12,10 +12,10 @@ from pick_sparkle import PickSparkle
 from tab_banner import render_tab_banner, tab_banner_area
 from route_progress import Progress, abbreviated, SWAPS, primary_rune_id
 from shop_dock import render_dock
-from playbook_interaction import GuideInput
+from playbook_interaction import BOOK_KEY, GuideInput
 from playbook_manual import render_manual
 from data_snapshot import build_patch, revision
-from shop_probe import locate_shop, shop_tooltip
+from shop_probe import locate_shop, shop_lane_box, shop_tooltip
 from win_overlay import Panel, cursor_local, foreground, foreground_target, visible_panel_rects
 from mss.exception import ScreenShotError
 import cv2
@@ -112,19 +112,48 @@ def scoreboard_box(rect):
     return dict(left=(l+r)//2-half, top=t+round(580*z), width=2*half, height=round(72*z))
 
 
+def _score_gold(b, g, r):
+    return (r>88) & (r-b>24) & (g>60) & (g-b>9)
+
+
+def _possible_marker(strip, box):
+    """The mandatory centre arrow fits entirely in the regular shop scan.
+
+    Resize with the same geometry as the full scoreboard check. Leave a
+    two-pixel interpolation margin, and fall back to the full check if the
+    lane misses any required pixels.
+    """
+    lane = strip.box
+    w,h = box['width'],box['height']
+    x, y = lane['left']-box['left'], box['top']-lane['top']
+    right = x + lane['width']
+    if (x < 0 or right > w or x+2 > .45*w or right-2 < .55*w
+            or y < 0 or y+h > lane['height']):
+        return True
+    pixels = strip.grab(lane)[y:y+h]
+    partial = np.zeros((h,w,pixels.shape[2]), dtype=pixels.dtype)
+    partial[:,x:right] = pixels
+    marker = cv2.resize(partial,(120,36),interpolation=cv2.INTER_LINEAR)[24:33,54:66]
+    return _score_gold(*marker[:,:,:3].astype(np.int16).transpose(2,0,1)).mean() > .20
+
+
 def scoreboard_visible(get_capture, rect):
     """Check both gold rails, the dark band and the downward centre marker."""
     if rect[3]-rect[1] < 600 or rect[2]-rect[0] < 800:
         return False
     box = scoreboard_box(rect)
     try:
-        frame = np.asarray(get_capture().grab(box))
+        capture = get_capture()
+        if isinstance(capture, ProbeStrip) and not _possible_marker(capture, box):
+            return False
+        frame = np.asarray(capture.grab(box))
         if frame.ndim != 3 or frame.shape[:2] != (box['height'], box['width']) or frame.shape[2] < 3:
             return False
-        b, g, r = cv2.resize(frame, (120,36), interpolation=cv2.INTER_LINEAR)[:,:,:3].astype(np.int16).transpose(2,0,1)
+        small = cv2.resize(frame, (120,36), interpolation=cv2.INTER_LINEAR)
+        b, g, r = small[:,:,:3].astype(np.int16).transpose(2,0,1)
     except (OSError, ValueError, RuntimeError, ScreenShotError, cv2.error):
         return False
-    gold = (r>88) & (r-b>24) & (g>60) & (g-b>9)
+    gold = _score_gold(b, g, r)
     rails = gold[13:19]
     if not ((rails[:,:43].mean(axis=1)>.72) & (rails[:,-43:].mean(axis=1)>.72)).any():
         return False
@@ -140,6 +169,17 @@ class ScoreboardProbe:
         self.target = None
         self.next_check = 0.
 
+    @staticmethod
+    def joint_capture(get_capture, rect):
+        """Only the two overlapping checks in this tick share a capture."""
+        probe = None
+        def get_strip():
+            nonlocal probe
+            if probe is None:
+                probe = ProbeStrip(get_capture(), (shop_lane_box(rect),))
+            return probe
+        return get_strip
+
     def poll(self, target, enabled, held, get_capture, now):
         if not enabled or held:
             self.target = None
@@ -153,11 +193,13 @@ class ScoreboardProbe:
         return visible
 
 
-def wait_tab_edge(delay, key_state, down):
-    """Wake the normal overlay loop on a Tab transition, without running it at 100 Hz."""
+def wait_tab_edge(delay, key_state, down, *, book_down=None, check_tab=True):
+    """Wake for Tab or the manual without making the full renderer run at 100 Hz."""
     deadline = time.monotonic() + delay
     while (left := deadline - time.monotonic()) > 0:
-        if bool(key_state(0x09) & 0x8000) != down:
+        if check_tab and bool(key_state(0x09) & 0x8000) != down:
+            return
+        if book_down is not None and bool(key_state(BOOK_KEY) & 0x8000) != book_down:
             return
         time.sleep(min(.010, left))
 

@@ -1,7 +1,7 @@
 # 整局主题和当前选卡窗口独立识别；只在原生边框出现后才读取卡名。
 # 死亡和升级用作触发旁证；不硬要求升到节点以后再死亡，避免漏掉复活后升级的卡页。
 # 进程内完成, 不存图, 不弹窗, 不启动子进程。停止: 在 out 目录创建名为 STOP 的文件。
-import sys, os, json, time, ssl, urllib.request, mss,ctypes
+import sys, os, json, time, mss,ctypes
 try:ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:pass
 from perf_runtime import configure_threads,Metrics,HEAVY_WORK
@@ -9,6 +9,7 @@ configure_threads()
 from PIL import Image
 from region_ocr import band_box
 from ocr_cards import ordinary_ids, refresh_catalog
+from ocr_runtime import warm_up
 from card_reader import CardReader,covered_title_slots
 from button import ButtonDetector, button_box, button_state, cv2
 from slots import slot_of
@@ -20,8 +21,8 @@ from win_overlay import (_window_pid, choice_visibility_occlusions, find_game, f
 from concurrent.futures import ThreadPoolExecutor
 from match_headliner import MatchHeadliner,read_announcements,kda_reward_visible
 from data_update import installed_game_build
+from game_states import fetch_player
 
-CTX = ssl._create_unverified_context()
 from runtime_paths import OUT as _OUT
 BASE = str(_OUT)
 OUT = BASE + '/slot-log.jsonl'
@@ -35,14 +36,9 @@ HEARTBEAT = 5.0    # 空闲时的心跳间隔 (秒)
 
 
 def live():
-    try:
-        with urllib.request.urlopen('https://127.0.0.1:2999/liveclientdata/allgamedata', context=CTX, timeout=.35) as r:
-            g = json.loads(r.read().decode('utf-8'))
-    except Exception:
-        return None
-    ap = g['activePlayer']
-    me = next((p for p in g['allPlayers'] if p['riotId'] == ap['riotId']), None)
-    if not me:
+    g, me = fetch_player()
+    if (not me or type(me.get('level')) is not int or type(me.get('isDead')) is not bool
+            or type(me.get('respawnTimer')) not in (float, int)):
         return None
     return {'gt': round(g['gameData']['gameTime']), 'lv': me['level'], 'dead': me['isDead'], 'resp': round(me['respawnTimer'], 1),
             'gameMode':g['gameData'].get('gameMode'),'champion':me.get('rawChampionName') or me.get('championName')}
@@ -51,6 +47,59 @@ def live():
 def log(rec):
     with open(OUT, 'a', encoding='utf-8') as f:
         f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+
+
+class DetectionWarmup:
+    """Notify the advisor once per match, warm this detector thread just once."""
+    def __init__(self, metrics, publish):
+        self.metrics, self.publish = metrics, publish
+        self.attempted = False
+        self.reset_match()
+
+    def reset_match(self):
+        self.ready = False
+        self.waiting_since = None
+        self.window_wait = None
+
+    def observe(self, now, state, gate):
+        if self.ready or state['gameMode'] != 'KIWI':
+            return
+        self.ready = True
+        self.waiting_since = time.monotonic()
+        try:
+            self.publish({'event':'game_ready', 't':now, 'gameMode':'KIWI',
+                          'gt':state['gt'], 'champion':state.get('champion')})
+        except OSError:
+            self.metrics.count('game_ready_log_failed')
+        # A mid-match launch may already have visible cards. Read those first.
+        if self.attempted or gate.open or state['lv'] >= min(gate.nodes):
+            return
+        self.attempted = True
+        try:
+            with self.metrics.span('ocr_warmup'):
+                warm_up()
+        except Exception:
+            self.metrics.count('ocr_warmup_failed')
+
+    def window_pending(self, discovered):
+        # Separate launch/visibility lag from actual OCR time. No HWND, title or pixels.
+        if self.waiting_since is None:
+            return
+        reason = 'window_unconfirmed' if discovered else 'window_not_found'
+        if not self.window_wait or self.window_wait[0] != reason:
+            now = time.monotonic()
+            if self.window_wait:
+                self.metrics.record(self.window_wait[0], now - self.window_wait[1])
+            self.window_wait = (reason, now)
+
+    def window_available(self):
+        if self.waiting_since is not None:
+            now = time.monotonic()
+            self.metrics.record('game_ready_to_window', now - self.waiting_since)
+            if self.window_wait:
+                self.metrics.record(self.window_wait[0], now - self.window_wait[1])
+                self.window_wait = None
+            self.waiting_since = None
 
 
 def publish_names(now, names=None, kind=None, *, confirmed_close=False):
@@ -68,7 +117,18 @@ def publish_unreadable(now, reason):
              'sourceUnavailableReason':reason, **notice})
 
 
+def merge_title_precheck(schedule, previous, *, due, focused, kind, covered, rerolls):
+    """Only a single uncertain but still readable glyph can wait for this capture's OCR."""
+    names = schedule.visible_names
+    return (due and focused and kind is None and not covered and not rerolls
+            and len(previous) == len(names) and all(previous) and names.count(None) == 1
+            and len(schedule.captured_titles) == len(names)
+            and len(schedule.verified_titles) == len(names)
+            and all(new is None or new == old for old, new in zip(previous, names)))
+
+
 gate, sm = ScanGate(), PopupStateMachine()
+warmup = DetectionWarmup(METRICS, log)
 match=MatchHeadliner()
 headliner_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='headliner')
 opening_job=None
@@ -98,8 +158,7 @@ with mss.MSS() as sct:
     def read_button():
         with METRICS.span('button_probe'):
             s = sct.grab(bbox)
-            crop = Image.frombytes('RGB', s.size, s.bgra, 'raw', 'BGRX')
-            return crop, round(det.similarity(crop), 2)
+            return s, round(det.similarity_bgra(s), 2)
 
     def title_covers():
         opaque = visible_panel_rects(include_decoration=False)
@@ -110,11 +169,12 @@ with mss.MSS() as sct:
     def title_band():
         with METRICS.span('name_band_capture'):
             shot = sct.grab(nbox)
-            return Image.frombytes('RGB', shot.size, shot.bgra, 'raw', 'BGRX')
+            return Image.frombytes('RGB', shot.size, shot.raw, 'raw', 'BGRX')
 
     while time.time() < END and not os.path.exists(STOP):
         try:
             METRICS.flush()
+            reader._expire_frame()
             now = time.time()
             stats['ticks'] += 1
             if not HEAVY_WORK.allow():
@@ -135,6 +195,11 @@ with mss.MSS() as sct:
                     if gate.observe(now,st['lv'],st['dead']):
                         next_probe=0.
                         last_page_probe=None
+                    if fresh is not None and not warmup.ready:
+                        warmup.observe(now, st, gate)
+                        now = time.time()
+                        if now - st_t >= live_every:
+                            continue  # Refresh a level that aged during cold start.
             if st is None:
                 scan_window.clear()
                 reader.clear()
@@ -142,6 +207,7 @@ with mss.MSS() as sct:
                 publish_names(now)
                 if in_game:
                     log({'t': round(now, 2), 'event': 'game_end'})
+                    warmup.reset_match()
                     match.clear()
                     published=None
                     frames=[]
@@ -161,6 +227,7 @@ with mss.MSS() as sct:
                 next_passive_check = now + (.12 if gate.open else .35)
             target = scan_window.resolve(front, now)
             if not target:
+                warmup.window_pending(scan_window.target is not None)
                 # Alt+Tab or a transient Z-order failure is not a native close.
                 # Return through the rail probe and compare freshly captured titles.
                 publish_unreadable(now, 'capture-owner-unavailable')
@@ -168,6 +235,7 @@ with mss.MSS() as sct:
                 last_page_probe = None
                 time.sleep(.12)
                 continue
+            warmup.window_available()
             rect=target[1]
             if match.observe_game((target[0],st['champion'],st['gameMode']),st['gt']):
                 publish_names(now)
@@ -223,6 +291,8 @@ with mss.MSS() as sct:
                 was_open=gate.open
                 stats['probes'] += 1
                 button_crop, sim = read_button()
+                if not was_open:
+                    button_crop = None
                 gate.probe(now, sim)
                 with METRICS.span('native_page_probe'):
                     # A low-rate edge-only fallback survives a missed/dim button;
@@ -262,11 +332,12 @@ with mss.MSS() as sct:
                     elif ctypes.windll.user32.GetAsyncKeyState(0x09) & 0x8000:
                         suspended = 'scoreboard'
                     else:
-                        opener = button_state(button_crop, sim)
+                        opener = button_state(Image.frombytes('RGB', button_crop.size, button_crop.raw, 'raw', 'BGRX'), sim)
                         if opener is True:
                             suspended = 'choice-button-visible'
                         elif opener is None:
                             suspended = 'choice-button-obscured'
+                button_crop = None
                 confirmed = gate.page(now, visible, button=opener)
                 if suspended:
                     publish_unreadable(now, suspended)
@@ -301,34 +372,44 @@ with mss.MSS() as sct:
                 offset=nbox['left']-view_left
                 covered={slot-1 for slot in covered_title_slots(band,frames,offset)}
                 covered.update(assistant_covered)
+                previous = names_schedule.visible_names if names_schedule.complete else ()
                 reroll_slots=names_schedule.observe_titles(band,frames,offset,covered)
-                publish_names(captured_at, names_schedule.visible_names, observation.kind)
+                stable_shards = (observation.kind=='stat_shard' and names_schedule.complete
+                                 and all(names_schedule.visible_names))
+                due = not stable_shards and names_schedule.due(band, now)
+                merge = merge_title_precheck(names_schedule, previous, due=due, focused=front==target,
+                                             kind=observation.kind, covered=covered, rerolls=reroll_slots)
+                if not merge:
+                    publish_names(captured_at, names_schedule.visible_names, observation.kind)
                 if reroll_slots:
                     reader.clear()
                     log({'t':captured_at,**st,'sim':sim,'page_visible':True,'edges_only':True,'captured_at':captured_at,
                          'slotCount':len(frames),'choiceReason':choice_reason,'reroll_slots':reroll_slots})
                 # Unchanged, fully verified stat shards have no advice. Keep
                 # checking title shapes for replacement without repeating OCR.
-                stable_shards = (observation.kind=='stat_shard' and names_schedule.complete
-                                 and all(names_schedule.visible_names))
-                if stable_shards or not names_schedule.due(band,now):
+                if not due:
+                    band=None
                     next_capture=now+.08
                     time.sleep(.04)
                     continue
                 stats['ocr']+=1
                 if assistant_covered:
-                    band=band.copy()
                     for index in assistant_covered:
                         x,_,width,_=frames[index]
                         band.paste((0,0,0),(x-offset,0,x-offset+width,band.height))
                 recognized_start=time.perf_counter()
-                with METRICS.span('recognition_total'):
-                    hits,lines,lines2=reader.read(band,F,mode,nbox['left'],view_left,W,frames)
+                try:
+                    with METRICS.span('recognition_total'):
+                        hits,lines,lines2=reader.read(band,F,mode,nbox['left'],view_left,W,frames)
+                except Exception:
+                    if merge:
+                        publish_unreadable(time.time(), 'title-verification-failed')
+                    raise
                 recognition_seconds=time.perf_counter()-recognized_start
                 # OCR may run across a reroll, tooltip or focus change. Only
                 # publish results that still match the currently visible glyphs.
                 still_target = foreground_target()
-                if not scan_window.still_visible(target, still_target):
+                if (merge and still_target != target) or not scan_window.still_visible(target, still_target):
                     publish_unreadable(time.time(), 'capture-owner-changed-during-ocr')
                     next_capture = next_probe = 0.
                     continue
@@ -344,6 +425,7 @@ with mss.MSS() as sct:
                     names_schedule.next = next_capture = 0.
                     METRICS.count('ocr_superseded')
                     continue
+                current_band=None
                 # Keep a bounded ring of failure evidence, never one new file per scan.
                 if (mode in ('scan','burst') and not reader.shard_slots
                         and len({h['name'] for h in hits})<len(frames) and now-last_miss>5):
@@ -357,6 +439,7 @@ with mss.MSS() as sct:
                                 'lines':[line['text'] for line in lines],
                                 'lines2':[line['text'] for line in lines2]},stream,ensure_ascii=False)
                     except OSError:pass
+                band=None
                 refresh_catalog()
                 slots = [[] for _ in frames]
                 exact_slots=set()
@@ -383,6 +466,11 @@ with mss.MSS() as sct:
                         slots=[[] for _ in frames]
                         exact_slots.clear()
                         complete=exact=False
+                # A changed or unverified read still needs the original gap for
+                # reroll tracking. Only an exact match may suppress the gap.
+                if merge and (not exact or choice_kind != observation.kind
+                              or any(slot[0] != old for slot, old in zip(slots, previous))):
+                    publish_names(captured_at, names_schedule.visible_names, observation.kind)
                 if choice_kind!=observation.kind:
                     names_schedule.forget_identities()
                 if exact and choice_kind!='stat_shard':
@@ -423,6 +511,10 @@ with mss.MSS() as sct:
             publish_unreadable(time.time(), 'capture-allocation-deferred')
             METRICS.count('allocation_failure_deferred')
             time.sleep(2)
+        finally:
+            # The loop is at module scope. Do not retain the two title captures
+            # and the button for the rest of the game after a selection.
+            band = current_band = button_crop = None
 publish_names(time.time())
 log({'t': round(time.time(), 2), 'event': 'stopped', **stats})
 headliner_pool.shutdown(wait=False,cancel_futures=True)

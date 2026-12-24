@@ -102,7 +102,7 @@ function advise(inp) {
   return out;
 }
 
-// Reuse immutable tables only for the duration of one offer. Each line carries
+// Reuse immutable tables for one match and statistics revision. Each line carries
 // fresh slots and live player data. A broken worker is restarted by the caller.
 if (process.argv[2] === '--offer') {
   const lines = require('node:readline').createInterface({ input: process.stdin, terminal: false });

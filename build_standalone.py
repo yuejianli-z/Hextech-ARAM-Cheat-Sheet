@@ -170,7 +170,9 @@ def verify(work, target):
             raise ValueError('Unpacked source does not match ' + name)
     print('Extracted source checks passed.', flush=True)
     env = {k:v for k, v in os.environ.items() if not k.upper().startswith(('LOL_', 'PYTHON', 'NODE_'))}
-    env.update(LOL_PROBE=str(parent / 'profile'), LOL_ASSET_ROOT=str(cache / 'dist/assets'),
+    env.update(LOL_NODE=str(cache / 'runtime/node/node.exe'),
+               LOL_BUTTON_TEMPLATE=str(cache / 'resources/海克斯强化按钮.png'),
+               LOL_PROBE=str(parent / 'profile'), LOL_ASSET_ROOT=str(cache / 'dist/assets'),
                LOL_STATISTICS_FEED=str(parent / 'offline'), TEMP=str(parent), TMP=str(parent))
     subprocess.run([str(cache / 'runtime/python/python.exe'), '-B', '-X', 'utf8',
                     str(ROOT / 'tests/run.py'), str(cache)], cwd=cache, env=env, check=True, timeout=240)
@@ -178,15 +180,15 @@ def verify(work, target):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from this tag or v0.1.87')
+    parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from the matching tag')
     parser.add_argument('--sha256', required=True, help='Expected SHA-256 from this release')
-    parser.add_argument('--version', default='0.1.88')
+    parser.add_argument('--version', default='0.1.94')
     parser.add_argument('--check', action='store_true', help='Check unpacking and run offline tests')
     opts = parser.parse_args()
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 14):
         parser.error('Use 64-bit Python 3.14 on Windows.')
     if not re.fullmatch(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}', opts.version):
-        parser.error('Version must be numeric, e.g. 0.1.88')
+        parser.error('Version must be numeric, e.g. 0.1.94')
     if not re.fullmatch(r'[0-9a-fA-F]{64}', opts.sha256):
         parser.error('Expected SHA-256 is not valid')
     BUILD.mkdir(exist_ok=True)

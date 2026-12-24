@@ -25,6 +25,10 @@ REQUESTED_EXE = None
 BUNDLES = LOCAL / 'HextechRuneAssistant/bundles'
 LOGS = LOCAL / 'LOLHextechAssistant/run/out'
 ROOT_NAME = '海斗小抄.exe'
+APP_DIR = LOCAL / 'LOLHextechAssistant/app'
+DESKTOP_NAME = '海克斯符文助手.exe'
+LINK_NAME = '海克斯助手游戏联动.exe'
+LINK_KEY = r'Software\LOLHextechAssistant\LeagueIntegration'
 KEY = 'LOLHextechAssistant.WorkbenchPerformance'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 HANDLE = win.K
@@ -51,6 +55,27 @@ class UnicodeString(C.Structure):
     _fields_ = [('length', W.USHORT), ('capacity', W.USHORT), ('buffer', C.c_void_p)]
 
 
+def installed_image(path, name):
+    # LeagueLinkSetup installs the pair under app/<ProductVersion> only.
+    version = path.parent.name.split('.')
+    return (path.name.casefold() == name.casefold() and path.parent.parent == APP_DIR
+            and len(version) in (3, 4) and all(v.isascii() and v.isdigit() for v in version))
+
+
+def linked_helper():
+    # A running workbench can outlive an update and rebind.
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, LINK_KEY) as key:
+            value, kind = winreg.QueryValueEx(key, 'LinkExecutable')
+        if kind == winreg.REG_SZ and isinstance(value, str):
+            path = Path(value)
+            if installed_image(path, LINK_NAME):
+                return path
+    except OSError:
+        pass
+    return None
+
+
 def root_role(handle):
     # Query only positively identified assistant launchers. Never persist arguments.
     size = W.ULONG()
@@ -66,7 +91,7 @@ def root_role(handle):
     args = C.wstring_at(arg.buffer, arg.length // 2).lower().split()
     if '--watch-league' in args:
         return '启动监听'
-    return '桌面（自动）' if '--league-auto-start' in args else '桌面（手动）'
+    return '桌面（自动）' if '--league-auto-start' in args or '--league-client' in args else '桌面（手动）'
 
 
 def stamp():
@@ -210,7 +235,10 @@ class Collector:
         workers = health()
         nodes = {}
         unavailable = []
-        root_names = {ROOT_NAME.casefold()}
+        helper = linked_helper()
+        root_names = {ROOT_NAME.casefold(), DESKTOP_NAME.casefold()}
+        if helper:
+            root_names.add(helper.name.casefold())
         if REQUESTED_EXE:
             root_names.add(REQUESTED_EXE.name.casefold())
         roots = {pid for pid,p in snap.items() if p['name'].casefold() in root_names}
@@ -236,7 +264,10 @@ class Collector:
                     if pid in roots or pid in self.prior:
                         unavailable.append(pid)
                     continue
-                root = pid in roots and (path.name.casefold() == ROOT_NAME.casefold() or path == REQUESTED_EXE)
+                # A manually opened desktop can remain live after a rebind.
+                # Match its actual installation, never a similarly named download.
+                root = pid in roots and (path.name.casefold() == ROOT_NAME.casefold()
+                    or path == REQUESTED_EXE or path == helper or installed_image(path, DESKTOP_NAME))
                 owned_worker = path.is_relative_to(BUNDLES)
                 old = self.prior.get(pid)
                 if not root and not owned_worker:
@@ -244,7 +275,8 @@ class Collector:
                 if root:
                     cache_key = (pid, raw[0])
                     if cache_key not in self.cached_roots:
-                        self.cached_roots[cache_key] = (root_role(handle), self.root_build(path))
+                        role = '启动监听' if path == helper else root_role(handle)
+                        self.cached_roots[cache_key] = (role, self.root_build(path))
                     role, build = self.cached_roots[cache_key]
                 else:
                     role = workers.get(pid, '内部组件')

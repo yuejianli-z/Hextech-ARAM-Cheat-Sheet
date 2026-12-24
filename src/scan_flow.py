@@ -51,6 +51,11 @@ def page_frames(capture,rect,preferred=3,occlusions=(),active_count=None, *,
         if active_count in candidates and (button_visible if button_visible is not None
                                            else _open_button_visible(capture, rect)):
             if callable(getattr(capture, 'grab', None)):
+                # Test both layouts on the very same frame. Their seven
+                # reroll buttons occupy a single narrow horizontal strip.
+                boxes = [choice_layout.reroll_box(rect, f)
+                         for group in candidates.values() for f in group]
+                capture = choice_layout.ProbeStrip(capture, boxes)
                 current = sum(choice_layout._visible_reroll(capture,rect,frame)
                               for frame in candidates[active_count])
                 for count,frames in candidates.items():
@@ -102,6 +107,8 @@ class ChoiceObservation:
         self.appeared_at = None
         self.confirm_initial = False
         self.confirm_change = False
+        self.changed_slot = None
+        self.same_frame_recheck = None
         self.last_change_at = None
         self.known = []
         self.missing_since = []
@@ -125,6 +132,8 @@ class ChoiceObservation:
             self.appeared_at = now
             self.confirm_initial = kind != 'stat_shard'
             self.confirm_change = False
+            self.changed_slot = None
+            self.same_frame_recheck = None
             self.last_change_at = None
             self.known = list(names)
             self.missing_since = [None]*len(names)
@@ -133,13 +142,14 @@ class ChoiceObservation:
                 # Forward one already captured title check. No new grab, OCR
                 # or stats lookup. Preserve the original heartbeat deadline
                 # for multi-slot changes that need the longer debounce.
-                interval = 1.
+                interval, since = 1., self.sent_at
                 if all(names):
                     if self.confirm_initial:
                         interval = ChoiceOfferVisit.FIRST_HAND_SECONDS
                     elif self.confirm_change:
                         interval = ChoiceOfferVisit.SINGLE_REROLL_SECONDS
-                if now-self.sent_at + 1e-6 < interval:
+                        since = self.last_change_at
+                if now-since + 1e-6 < interval:
                     return None
                 if all(names):
                     extra = self.confirm_change and not self.confirm_initial
@@ -147,7 +157,16 @@ class ChoiceObservation:
                     if extra and now-self.sent_at < 1.:
                         return self._event(now, 'OPEN', names, kind)
             else:
-                self.confirm_change = False
+                # The glyph check may revoke a title just before OCR verifies
+                # it on the same capture. Still publish the gap. Only resume
+                # the original one-shot check for the exact same new hand.
+                resume, self.same_frame_recheck = self.same_frame_recheck, None
+                if (self.confirm_change and names.count(None) == 1
+                        and names[self.changed_slot] is None
+                        and all(a is None or a == b for a,b in zip(names, self.last))):
+                    self.same_frame_recheck = now, self.last
+                self.confirm_change = (resume == (now, names) and
+                                       now-self.last_change_at < ChoiceOfferVisit.SINGLE_REROLL_SECONDS)
             changed = []
             for i, name in enumerate(names):
                 if name is None:
@@ -168,6 +187,8 @@ class ChoiceObservation:
                     and all(a is None or a == b for a, b in zip(self.last, names))
                     and (self.last_change_at is None
                          or now-self.last_change_at >= ChoiceOfferVisit.STABLE_SECONDS))
+                if self.confirm_change:
+                    self.changed_slot = self.last.index(None)
                 self.last_change_at = now
         self.last, self.kind, self.sent_at = names, kind, now
         return self._event(now, 'OPEN', names, kind)

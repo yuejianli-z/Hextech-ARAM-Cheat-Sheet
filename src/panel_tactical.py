@@ -267,14 +267,6 @@ def dismiss_glyph(image, bounds):
                   fill=IVORY,width=max(1,s//2))
 
 
-def key_hint(c,ev,y,text='展开玩法'):
-    label=ev.get('hotkeyLabel','Ctrl+Alt+K')
-    width=c.text_width(label,11,True)+16
-    c.rect((20,y,20+width,y+23),fill=RAISED,radius=4)
-    c.text(28,y+5,label,11,IVORY,True)
-    c.text(28+width,y+5,text,11,MUTED,max_width=c.w-width-50)
-
-
 def older_build_sample(ev):
     meta=(ev.get('winrate') or {}).get('meta') or {}
     build=(ev.get('headliner') or {}).get('gameBuild')
@@ -456,7 +448,6 @@ def choice(ev,scale=1,embedded=False):
     c.text(20,137,detail,11,MUTED,max_width=320)
     for i,row in enumerate(model['rows']):
         draw_choice_row(c,row,177+i*136,theme,(model.get('choiceContext') or {}).get('mixed'),sum(r.get('best',False) for r in model['rows'])>1,any(r.get('low') for r in model['rows']))
-    key_hint(c,ev,height-54,'查看'+name+'的玩法')
     provenance(c,ev,height-18)
     return c.finish()
 
@@ -534,14 +525,14 @@ def guide_sheet(ev,scale=1):
     if not identifier:
         c.wrap(20,99,'等确认你的英雄，再给对应的玩法',18,IVORY,lines=2,bold=True)
         c.text(20,166,'不沿用上局英雄，也不拿队友替代',12,MUTED)
-        key_hint(c,ev,190,'收起');return c.finish()
+        return c.finish()
     if not ready:
         c.display(20,101,'先看这位英雄的三档目标',20,max_width=w-40)
         leaders(c,ev,153,True)
         c.line(310)
         c.text(20,333,'玩法资料还在补充',16,IVORY,True)
         c.wrap(20,363,'上方统计可用；装备和操作没有依据的部分不硬填。',13,MUTED,lines=2)
-        key_hint(c,ev,h-38,'收起');return c.finish()
+        return c.finish()
     c.wrap(20,92,clean_strategy_title(guide,hero),20,IVORY,width=w-40,lines=2,line_height=26,bold=True)
     source_line(c,guide,149)
     core_augments(c,guide,179,3)
@@ -593,7 +584,7 @@ def guide_sheet(ev,scale=1):
     unresolved=view['unresolved']
     if unresolved:c.text(20,h-81,'未核实：'+ '、'.join(unresolved)+'，不列入推荐',11,BRASS,max_width=w-40)
     provenance(c,ev,h-64)
-    key_hint(c,ev,h-38,'收起玩法');return c.finish()
+    return c.finish()
 
 
 def death_sheet(ev,scale=1):
@@ -621,7 +612,7 @@ def death_sheet(ev,scale=1):
         c.wrap(20,490,ops[0] if ops else clean_strategy_title(guide,hero),13,MUTED,lines=2,line_height=19)
         source_line(c,guide,544)
     else:c.text(20,490,'玩法资料待补充，统计照常可用',11,MUTED,max_width=w-40)
-    key_hint(c,ev,h-38,'展开装备与操作');return c.finish()
+    return c.finish()
 
 
 def loading_sheet(ev,scale=1):
@@ -637,5 +628,4 @@ def loading_sheet(ev,scale=1):
     guide=ev.get('strategy') or {}
     title=clean_strategy_title(guide,hero) if guide.get('status') not in (None,'placeholder') else '玩法资料待补充'
     c.wrap(20,326,title,15,IVORY,lines=2,line_height=21,bold=True)
-    key_hint(c,ev,383,'查看核心、装备与操作')
     provenance(c,ev,419);return c.finish()

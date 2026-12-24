@@ -14,6 +14,29 @@ import initial_draft_cards as cards
 
 
 class InitialChoices(unittest.TestCase):
+    def test_title_result_rechecks_card_layout_and_discards_a_lost_capture(self):
+        state = cards.InitialDraftCards()
+        self.addCleanup(state.close)
+        target = (1, (0,0,1538,864), 'client')
+        scene = Image.new('RGB', (cards.CAPTURE_WIDTH,cards.CAPTURE_HEIGHT))
+        shot = SimpleNamespace(size=scene.size,rgb=scene.tobytes())
+        capture = lambda: SimpleNamespace(grab=lambda _:shot)
+        lost = lambda: SimpleNamespace(grab=lambda _:None)
+        pair = ((227,49,223,360),(485,49,223,360))
+        future = Future()
+        future.set_result((901,11))
+        with patch.object(state.worker,'submit',return_value=future), \
+             patch.object(cards,'locate_cards',side_effect=[(),pair,(),(),(),pair,(),pair]), \
+             patch.object(cards,'render_readings',return_value=('confirmed', (0,0))):
+            self.assertIsNone(state.find(target,(),capture,now=1.,read_titles=True))
+            # First recognition finishes after both card frames disappeared.
+            self.assertIsNone(state.find(target,(),capture,now=1.02,read_titles=True))
+            self.assertIsNone(state.find(target,(),capture,now=1.2,read_titles=True))
+            self.assertIsNotNone(state.find(target,(),capture,now=1.22,read_titles=True))
+            self.assertIsNone(state.find(target,(),lost,now=1.4,read_titles=True))
+            self.assertIsNone(state.painted)
+            self.assertFalse(state.heroes)
+
     def test_missing_offer_ids_and_partial_nami_caption_use_real_card_portraits(self):
         import game_status_badge
         fixture = Path(__file__).parent/'verification/release-replay/initial-nami-yi.png'
@@ -260,7 +283,7 @@ class InitialChoices(unittest.TestCase):
                     self.assertEqual(image.size, (round(360 * scale), round(720 * scale)))
                     rows = self.bench_rows()
                     self.assertFalse(any('翻页' in row['text'] for row in rows))
-                    footer = next(row for row in rows if row['text'] == 'Alt+B')
+                    self.assertFalse(any(row['text'] in ('Alt+B', 'Ctrl+Alt+K', '展开玩法') for row in rows))
                     last_bottom = 0
                     for seat, key in enumerate(bench[:count], 1):
                         stats = phase.hero_stats(key)
@@ -277,7 +300,7 @@ class InitialChoices(unittest.TestCase):
                         population = next(row for row in rows if row['text'] == phase.population_label(stats)
                                           and rank['box'][3] < row['box'][1] < top + 32)
                         last_bottom = population['box'][3]
-                    self.assertLess(last_bottom, footer['box'][1])
+                    self.assertLess(last_bottom, 686)
 
     def test_bench_overflow_is_reachable_and_refilling_drops_the_old_page(self):
         bench = [526, 63, 107, 888, 800, 112, 23, 36, 64, 33, 85]
