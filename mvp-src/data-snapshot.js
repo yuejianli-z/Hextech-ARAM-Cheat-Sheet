@@ -99,11 +99,32 @@ function olderSnapshot(meta, base) {
     (meta.sourceSeq < base.sourceSeq && !(newer && now > before));
 }
 
-function select() {
+function readPointer(file) {
+  const text = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true}).decode(fs.readFileSync(file));
+  const pointer = JSON.parse(text);
+  // Python requires an integer format token. JSON.parse alone erases the
+  // difference between 2, 2.0 and 2e0. Skip punctuation inside JSON strings.
+  let depth = 0;
+  for (const [token, key, number] of text.matchAll(/("(?:[^"\\]|\\.)*")(?:\s*:\s*(-?[\d.eE+-]+))?|[{}\[\]]/g)) {
+    if (key) {
+      if (depth === 1 && number && JSON.parse(key) === 'format' && !/^[12]$/.test(number))
+        throw Error('Invalid snapshot format token');
+    } else if (token === '{' || token === '[') {
+      if (++depth > 128) throw Error('Excessive snapshot pointer nesting');
+    } else depth--;
+  }
+  // In valid JSON, each colon outside a string denotes one object member.
+  // Re-encoding drops duplicate keys, including escaped and nested duplicates.
+  const members = s => s.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1;
+  if (members(text) !== members(JSON.stringify(pointer))) throw Error('Duplicate snapshot key');
+  return pointer;
+}
+
+function select(onTemporaryFailure) {
   const embedded = read(path.join(baseline, 'winrate.json'));
   for (const name of ['active.json', 'previous.json']) {
     try {
-      const pointer = read(path.join(cache, name));
+      const pointer = readPointer(path.join(cache, name));
       if (![1, 2].includes(pointer.format) || !/^[a-f0-9]{64}$/.test(pointer.revision)) throw Error('Unsupported data pointer');
       const folder = path.join(cache, 'versions', pointer.revision);
       const values = {};
@@ -147,7 +168,12 @@ function select() {
         return {...data, ha:embedded.ha};
       }
       return data;
-    } catch (_) { /* A corrupt or incompatible cache never prevents offline startup. */ }
+    } catch (error) {
+      // A worker can retry a locked file without polling permanently invalid caches.
+      if (typeof onTemporaryFailure === 'function' &&
+          ['EACCES','EPERM','EBUSY','EMFILE','ENFILE','EIO','EAGAIN','EINTR','ETIMEDOUT'].includes(error.code))
+        onTemporaryFailure(error);
+    }
   }
   return embedded;
 }

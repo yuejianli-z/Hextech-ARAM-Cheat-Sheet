@@ -74,7 +74,7 @@ def log(rec):
         return False
     # Signal only after the complete record is visible. Ordinary capture
     # diagnostics and detector heartbeats do not need a wake-up.
-    if rec.get('event') in ('choice_observation', 'game_ready', 'game_end', 'headliner'):
+    if rec.get('event') in ('choice_observation', 'game_ready', 'game_end', 'headliner', 'warm_request'):
         advice_signal.notify()
     return True
 
@@ -89,8 +89,27 @@ class DetectionWarmup:
     def reset_match(self):
         self.ready = False
         self.retry_ready = False
+        self.pending_warm = None
         self.waiting_since = None
         self.window_wait = None
+
+    def before_cards(self, now, state):
+        # Reuse the fresh detector frame, never query the game for a timer.
+        pending = self.pending_warm
+        if pending is None:
+            return
+        if pending != (state.get('liveSession'), state.get('champion')):
+            self.pending_warm = None
+            return
+        if state['gt'] < 1 and state['lv'] == 1:
+            return
+        self.pending_warm = None
+        try:
+            if self.publish({'event':'warm_request', 't':now, 'gameMode':'KIWI',
+                             'liveSession':pending[0], 'champion':pending[1]}) is False:
+                self.metrics.count('warm_request_log_failed')
+        except OSError:
+            self.metrics.count('warm_request_log_failed')
 
     def observe(self, now, state, gate):
         if self.ready or state['gameMode'] != 'KIWI':
@@ -103,8 +122,16 @@ class DetectionWarmup:
         else:
             self.waiting_since = time.monotonic()
         try:
-            sent = self.publish({'event':'game_ready', 't':now, 'gameMode':'KIWI',
-                                 'gt':state['gt'], 'champion':state.get('champion')})
+            ready = {'event':'game_ready', 't':now, 'gameMode':'KIWI',
+                     'gt':state['gt'], 'champion':state.get('champion')}
+            # Only defer the extra statistics process. Reset the previous
+            # match and warm the OCR engine at the original instant.
+            if (not gate.open and state['gt'] == 0 and state['lv'] == 1
+                    and state.get('liveSession') and state.get('champion')):
+                ready['warmOnClock'] = state['liveSession']
+            sent = self.publish(ready)
+            if sent is not False and 'warmOnClock' in ready:
+                self.pending_warm = ready['warmOnClock'], ready['champion']
             if sent is False and not gate.open and state['lv'] < min(gate.nodes):
                 self.ready = False
                 self.retry_ready = True
@@ -198,12 +225,19 @@ def scoreboard_divider(band, center):
     return False
 
 
-def merge_title_precheck(schedule, previous, *, due, focused, kind, covered, rerolls):
-    """Only a single uncertain but still readable glyph can wait for this capture's OCR."""
+def merge_title_precheck(schedule, previous, *, due, focused, kind, covered, rerolls, pending=None):
+    """Hold a provisional gap for this capture's OCR only while all glyphs are visible."""
     names = schedule.visible_names
-    return (due and focused and kind is None and not covered and not rerolls
-            and len(previous) == len(names) and all(previous) and names.count(None) == 1
-            and len(schedule.captured_titles) == len(names)
+    if not (due and focused and kind is None and not covered
+            and len(previous) == len(names) and all(previous)
+            and len(schedule.captured_titles) == len(names)):
+        return False
+    # A whole-band transition can invalidate every fingerprint just before
+    # the independent second read. Never send a false blank for the same
+    # exact hand. The caller still revokes on differing/inexact OCR or focus loss.
+    if pending is not None and not any(names) and tuple(previous) == pending:
+        return True
+    return (not rerolls and names.count(None) == 1
             and len(schedule.verified_titles) == len(names)
             and all(new is None or new == old for old, new in zip(previous, names)))
 
@@ -294,7 +328,10 @@ with mss.MSS() as sct, closing(live_feed.OfferSignal()) as advice_signal:
                 names_schedule.clear()
                 publish_unreadable(now, 'low-commit')
                 METRICS.count('scan_deferred_low_commit')
-                time.sleep(.5)
+                if in_game:
+                    HEAVY_WORK.recover_scan()
+                else:
+                    time.sleep(.5)
                 continue
             # A failed request still counts as a poll, even before a game starts.
             if time.monotonic() - st_t >= live_interval(st):
@@ -318,6 +355,8 @@ with mss.MSS() as sct, closing(live_feed.OfferSignal()) as advice_signal:
                     if gate.observe(now,st['lv'],st['dead']):
                         next_probe=0.
                         last_page_probe=None
+                    if warmup.pending_warm is not None:
+                        warmup.before_cards(now, st)
                     if not warmup.ready:
                         warmup.observe(now, st, gate)
                         now = time.time()
@@ -526,7 +565,9 @@ with mss.MSS() as sct, closing(live_feed.OfferSignal()) as advice_signal:
                                  and all(names_schedule.visible_names))
                 due = not stable_shards and title_read_due(names_schedule, band, frames, offset, now)
                 merge = merge_title_precheck(names_schedule, previous, due=due, focused=front==target,
-                                             kind=observation.kind, covered=covered, rerolls=reroll_slots)
+                                             kind=observation.kind, covered=covered, rerolls=reroll_slots,
+                                             pending=observation.last if observation.confirm_initial
+                                             or observation.confirm_change else None)
                 if not merge:
                     publish_names(captured_at, names_schedule.visible_names, observation.kind)
                 if reroll_slots:

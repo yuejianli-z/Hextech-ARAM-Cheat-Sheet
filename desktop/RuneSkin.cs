@@ -180,6 +180,7 @@ internal sealed partial class LeagueSkin {
         NavCardLayouts.Click+=delegate { ShowPage("card-layouts"); };
         NavAutoLaunch.Click+=delegate { ShowPage("autolaunch"); };
         AutoLaunchStatus(true, "正在定位 LeagueClient.exe…", false, "正在核验");
+        InitReports();
         HomeActionInit();
         InitialisePages();
         Button("NavData").Click += delegate { RefreshSyncHistory(); };
@@ -192,6 +193,109 @@ internal sealed partial class LeagueSkin {
         return new FontFamily(new Uri(folder+Path.DirectorySeparatorChar),"./#Hextech Desktop UI");
     }
     Button Button(string name) { return (Button)View.FindName(name); }
+    // Keep only curated descriptions. Never copy raw exception text, paths, logs,
+    // account names, game data or client connection parameters.
+    sealed class Problem {
+        public string Code, Reason;
+        public DateTimeOffset At;
+        public string Line { get { return At.ToString("yyyy-MM-dd HH:mm:ss zzz",System.Globalization.CultureInfo.InvariantCulture)+"  "+Code+"  "+Reason; } }
+    }
+    readonly System.Collections.Generic.List<string> problemOrder=new System.Collections.Generic.List<string>();
+    readonly System.Collections.Generic.Dictionary<string,Problem> problems=new System.Collections.Generic.Dictionary<string,Problem>();
+    readonly System.Windows.Threading.DispatcherTimer copyReset=new System.Windows.Threading.DispatcherTimer {Interval=TimeSpan.FromSeconds(3)};
+    Problem previous;
+    void InitReports() {
+        copyReset.Tick+=delegate { copyReset.Stop(); RenderReports(); };
+        Button("CopyReport").Click+=CopyReport;
+    }
+    internal void Report(string area,string code=null,string reason=null) {
+        Problem entry;
+        bool found=problems.TryGetValue(area,out entry);
+        if(String.IsNullOrEmpty(code)) {
+            if(!found)return;
+            problems.Remove(area);
+            problemOrder.Remove(area);
+        } else {
+            if(found && entry.Code==code && entry.Reason==reason)return;
+            if(found)problemOrder.Remove(area);
+            problems[area]=new Problem {At=DateTimeOffset.Now, Code=code, Reason=reason};
+            previous=problems[area];
+            problemOrder.Add(area);
+            Program.Log("diagnostics "+code);
+        }
+        copyReset.Stop();
+        RenderReports();
+    }
+    internal string ReportSummary() {
+        if(problems.Count==0 && previous==null)return "";
+        var lines=new System.Collections.Generic.List<string>();
+        lines.Add("海斗小抄 "+VersionLabel+" · Windows "+Environment.OSVersion.Version+" · "+
+            (Environment.Is64BitProcess?"x64":"x86")+" · "+(DesktopAccess.Elevated()?"管理员":"普通权限"));
+        if(problems.Count==0)lines.Add("上次异常（当前未报告） "+previous.Line);
+        else foreach(var key in problemOrder)lines.Add(problems[key].Line);
+        return String.Join(Environment.NewLine,lines.ToArray());
+    }
+    void RenderReports() {
+        var copy=Button("CopyReport");
+        bool active=problems.Count>0;
+        Problem p=active?problems[problemOrder[problemOrder.Count-1]]:previous;
+        copy.Visibility=p==null?Visibility.Collapsed:Visibility.Visible;
+        if(p==null)return;
+        copy.Content=active?"复制诊断信息":"复制上次异常";
+        var label=Text("ReportLabel");
+        label.Text=active?p.Code+(problems.Count>1?" · 共 "+problems.Count+" 项":""):"";
+        label.View.Foreground=Brush("#E2BF78");
+        copy.ToolTip=p.Reason+"\n复制版本、时间、系统、权限和异常说明。不会自动发送。";
+        System.Windows.Automation.AutomationProperties.SetName(copy,p.Code+" "+copy.Content);
+    }
+    async void CopyReport(object sender,RoutedEventArgs e) {
+        var copy=Button("CopyReport");
+        if(!copy.IsEnabled)return;
+        copy.IsEnabled=false;
+        bool ok=false;
+        try {
+            string note=ReportSummary();
+            if(note.Length==0)return;
+            for(int attempt=0;attempt<3;attempt++) {
+                try { Clipboard.SetText(note); ok=true; break; }
+                catch(COMException ex) {
+                    if(ex.ErrorCode!=unchecked((int)0x800401D0) || attempt==2)break;
+                }
+                await System.Threading.Tasks.Task.Delay(60*(attempt+1));
+            }
+        } catch(Exception ex) { Program.Log("diagnostic copy: "+ex.GetType().Name); }
+        finally {
+            copy.IsEnabled=true;
+            copy.Content=ok?"已复制，可发给作者":"复制失败，请重试";
+            copyReset.Stop();
+            copyReset.Start();
+        }
+    }
+    internal void UpdateIssue(string text,bool checking) {
+        string message=text??"";
+        if(message.Contains("拦截")) Report("update","U05","安全软件拦截了更新。请查看保护历史，保持防护开启。");
+        else if(message.Contains("代理要求身份验证") || System.Text.RegularExpressions.Regex.IsMatch(message,@"\bHTTP\s+407\b"))
+            Report("update","U13","代理要求身份验证，请检查系统代理的登录状态后重试。");
+        else if(message.Contains("限流") || message.Contains("请求次数已达上限") || System.Text.RegularExpressions.Regex.IsMatch(message,@"\bHTTP\s+429\b"))
+            Report("update","U14","GitHub 暂时限制请求次数，请稍后重新检查，避免反复点击。");
+        else if(message.Contains("无法解析 GitHub 地址"))Report("update","U15","无法解析 GitHub 地址，请检查网络后重试。");
+        else if(message.Contains("版本清单格式错误"))Report("update","U16","版本清单格式错误，已停止更新。请稍后重新检查。");
+        else if(message.Contains("无法解析代理地址"))Report("update","U17","无法解析代理地址，请检查系统代理。");
+        else if(message.Contains("连接中断"))Report("update","U18","连接中断，已保留当前版本。请检查网络后重试。");
+        else if(message.Contains("权限"))Report("update","U09","无法写入更新目录，请检查文件权限。");
+        else if(message.Contains("磁盘空间"))Report("update","U10","磁盘空间不足，请清理后重试。");
+        else if(message.Contains("被占用"))Report("update","U11","更新文件被占用，请稍后重试。");
+        else if(message.Contains("超时"))Report("update",checking?"U01":"U02",checking?"版本检查超时，请稍后重新检查。":"下载超时，已保留当前版本。请稍后重试。");
+        else if(message.Contains("安全连接"))Report("update","U03","无法建立安全连接，请检查系统时间和网络。");
+        else if(message.Contains("校验") || message.Contains("冲突"))Report("update","U04","版本文件校验失败，已停止更新。请重新检查版本。");
+        else if(message.Contains("已恢复"))Report("update","U06","新版启动失败，已回到原版本。");
+        else {
+            var match=System.Text.RegularExpressions.Regex.Match(message,@"\bHTTP\s+([1-5]\d\d)\b");
+            string http=match.Success?"（HTTP "+match.Groups[1].Value+"）":"";
+            Report("update",checking?"U07":"U08",(checking?"版本检查失败":"更新未完成")+http+"，请稍后重试。");
+        }
+        dismissResult.Stop();
+    }
     void UpdateMessage(string text) {
         dismissResult.Stop();
         Text("AppUpdateResult").Text = text;
@@ -223,10 +327,12 @@ internal sealed partial class LeagueSkin {
                 }
             }
             UpdateMessage(result.Message);
+            UpdateIssue(result.Message,true);
             // Keep the last failure visible until the player checks again.
             dismissResult.Stop();
             return;
         }
+        Report("update");
         offeredUpgrade = result.Available;
         DisplayUpgrade();
         UpdateMessage(manual && result.Available == null ? result.Message : "");
@@ -247,12 +353,15 @@ internal sealed partial class LeagueSkin {
         UpdateMessage("正在核对发布版本…");
     }
     internal void WaitForDataSync() { if (upgrading) UpdateMessage("等待数据同步完成…"); }
+    internal void ShowReceived(string text) {
+        if (upgrading) UpdateMessage(text);
+    }
     internal void ShowUpgradeProgress(int percent) {
         if (!upgrading) return;
         UpdateMessage(percent >= 100 ? "已校验，正在更新…" :
             percent <= 0 ? "正在下载新版…" : "正在下载 " + percent + "%");
     }
-    internal void EndUpgrade(string message, bool installed = false) {
+    internal void EndUpgrade(string message, bool installed = false, DateTimeOffset? when=null) {
         if (upgrading) AutoLaunchToggle.IsEnabled = AutoExitToggle.IsEnabled = AutoLaunchDetect.IsEnabled = true;
         upgrading = false;
         CheckAppUpdate.IsEnabled = true;
@@ -260,6 +369,13 @@ internal sealed partial class LeagueSkin {
         if (installed) offeredUpgrade = null;
         DisplayUpgrade();
         UpdateMessage(message ?? "");
+        if (installed) Report("update");
+        else if (!String.IsNullOrEmpty(message) && message!="已校验，正在重启…" && !message.Contains("编辑后") && !message.Contains("正忙"))
+        {
+            UpdateIssue(message,message.Contains("检查超时"));
+            Problem stored;
+            if(when.HasValue && problems.TryGetValue("update",out stored))stored.At=when.Value;
+        }
     }
     bool showChecks=true;
     readonly bool[] attention=new bool[5];
@@ -280,9 +396,24 @@ internal sealed partial class LeagueSkin {
         Element("StatusView").Unloaded+=delegate { showingArt=0; artGeneration++; ((Image)Element("HeroArt")).Source=null; };
         Element("StatusView").Loaded+=delegate { RefreshArtwork(); };
     }
+    string adviceNote;
+    internal void AdviceNote(string message) {
+        if (adviceNote==message) return;
+        adviceNote=message;
+        if (String.IsNullOrEmpty(message)) Report("advice");
+        else if(message.Contains("英雄")) Report("advice","R01","暂未识别英雄，正在重试。");
+        else if(message.Contains("写入")) Report("advice","R02","推荐写入失败，正在重试。");
+        else if(message.Contains("超时")) Report("advice","R03","推荐计算超时，正在重试。");
+        else if(message.Contains("结果异常")) Report("advice","R04","推荐结果格式异常，正在重试。");
+        else Report("advice","R05","推荐计算失败，正在重试。");
+        if(lastPhase>=3 && lastMode=="KIWI" && !lastAwaiting)
+            ApplyGameSignal(lastOCR);
+        RefreshChecks();
+    }
     void RefreshChecks() {
         int ready=checks.Count(x=>x);
-        Text("ReadyCount").Text=ready==checks.Length?"全部就绪":ready+" / "+checks.Length+" 已就绪";
+        Text("ReadyCount").Text=adviceNote ?? (ready==checks.Length?"5 项环境检查通过":ready+" / "+checks.Length+" 已就绪");
+        Text("ReadyCount").View.Foreground=Brush(adviceNote==null?"#A09B8C":"#E2BF78");
         Button("MoreChecks").Content=showChecks?"收起详情":"查看详情";
         Button("MoreChecks").Visibility=attention.All(x=>x)?Visibility.Hidden:Visibility.Visible;
         for(int i=0;i<checkNames.Length;i++) {
@@ -295,7 +426,9 @@ internal sealed partial class LeagueSkin {
             Text(key+"Note").View.Foreground=Brush(attention[i]?"#E2BF78":"#B9B5A9");
         }
     }
-    int artId,showingArt,artGeneration;
+    int artId,showingArt;
+    // Only the UI thread advances this value. Workers check it without touching WPF.
+    volatile int artGeneration;
     string heroName;
     internal void HeroSummary(string hero,int id) {
         if(lastPhase<2 || lastMode!="KIWI" || lastAwaiting || String.IsNullOrWhiteSpace(hero)) { hero=null; id=0; }
@@ -318,14 +451,17 @@ internal sealed partial class LeagueSkin {
             }
         } catch(Exception) { return null; }
     }
-    static ImageSource LoadArtwork(int id,out bool portrait) {
+    ImageSource LoadArtwork(int id,int generation,out bool portrait) {
+        portrait=false;
+        if(generation!=artGeneration)return null;
         ImageSource source=null;
         if(id>0) {
             string path=Path.Combine(Program.Bundle,"dist","assets","splash",id.ToString(System.Globalization.CultureInfo.InvariantCulture)+".jpg");
             source=RuneUI.Picture(path,768);
         }
         portrait=source!=null;
-        return FrameArtwork(source??BridgeArtwork(),portrait);
+        if(source==null && generation==artGeneration)source=BridgeArtwork();
+        return generation==artGeneration?FrameArtwork(source,portrait):null;
     }
     // Reuse the decoded frame. A small, smoothly enlarged copy supplies the soft
     // edges; the original stays sharp at the subject. No live full-pane blur.
@@ -364,8 +500,41 @@ internal sealed partial class LeagueSkin {
             new Point(0,0),new Point(.34,0)):null;
         target.Source=source;
     }
+    bool inTray, collectionQueued, retiredArtwork;
+    long nextDesktopCollection, nextHideCollection;
+    internal void HostVisible(bool visible) {
+        if (inTray == !visible) return;
+        inTray=!visible;
+        retiredArtwork=inTray && ((Image)Element("HeroArt")).Source!=null;
+        RefreshArtwork();
+        if (!visible) ReleaseIdleViews();
+    }
+    void ReleaseIdleViews() {
+        // Keep the active page, draft choices and all in-progress edits intact.
+        if (CurrentPage!="library") ReleaseLibrary();
+        if (CurrentPage!="card-layouts") CardLayouts.ReleaseTiles();
+        if (collectionQueued || View.Dispatcher.HasShutdownStarted) return;
+        collectionQueued=true;
+        View.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,
+            new Action(delegate {
+                collectionQueued=false;
+                if (View.Dispatcher.HasShutdownStarted || (!inTray && lastPhase<3)) return;
+                // The loading transition usually runs while the portrait is still
+                // visible. Let the first real image release through that cooldown,
+                // but coalesce rapid hide/restore cycles and hidden phase changes.
+                var stamp=System.Diagnostics.Stopwatch.GetTimestamp();
+                bool released=inTray && retiredArtwork;
+                retiredArtwork=false;
+                if (stamp<nextDesktopCollection && (!released || stamp<nextHideCollection)) return;
+                nextDesktopCollection=stamp+5L*System.Diagnostics.Stopwatch.Frequency;
+                if (released) nextHideCollection=nextDesktopCollection;
+                // Reclaim retired images/controls on this desktop process only.
+                // Never trim working sets, wait for finalizers or run from a polling timer.
+                GC.Collect(2,GCCollectionMode.Forced,false);
+            }));
+    }
     void RefreshArtwork() {
-        int id=Element("StatusView").IsVisible?(artId>0?artId:-1):0;
+        int id=!inTray && statusView.IsLoaded && statusView.IsVisible?(artId>0?artId:-1):0;
         if(showingArt==id)return;
         showingArt=id;
         int generation=++artGeneration;
@@ -374,10 +543,11 @@ internal sealed partial class LeagueSkin {
         if(id==0)return;
         var dispatcher=target.Dispatcher;
         bool portrait=false;
-        System.Threading.Tasks.Task.Run(()=>LoadArtwork(id,out portrait)).ContinueWith(task=>{
+        System.Threading.Tasks.Task.Run(()=>LoadArtwork(id,generation,out portrait)).ContinueWith(task=>{
+            if(artGeneration!=generation)return;
             if(task.Status!=System.Threading.Tasks.TaskStatus.RanToCompletion || task.Result==null || dispatcher.HasShutdownStarted)return;
             dispatcher.BeginInvoke(new Action(delegate {
-                if(artGeneration==generation && Element("StatusView").IsVisible)DisplayArtwork(task.Result,portrait);
+                if(artGeneration==generation && statusView.IsLoaded && statusView.IsVisible)DisplayArtwork(task.Result,portrait);
             }));
         });
     }
@@ -407,13 +577,19 @@ internal sealed partial class LeagueSkin {
     string lastMode, lastLobbyPhase, lastLobbyMode;
     int? lastPartySize;
     bool lastOCR,lastAwaiting;
+    void ApplyGameSignal(bool ocrReady) {
+        Title.Text=adviceNote!=null?"推荐重试中":ocrReady?"生效中":"部分可用";
+        signal1.Fill=Brush(adviceNote!=null?"#F0BE52":ocrReady?"#0AC8B9":"#C89B3C");
+    }
     internal void Phase(int index,string mode=null,bool ocrReady=true,bool awaiting=false,
             string lobbyPhase=null,int? partySize=null,string lobbyMode=null) {
         if(index!=1) { lobbyPhase=null; partySize=null; lobbyMode=null; }
         if(lastPhase==index && lastMode==mode && lastOCR==ocrReady && lastAwaiting==awaiting
             && lastLobbyPhase==lobbyPhase && lastPartySize==partySize && lastLobbyMode==lobbyMode)return;
         lastLobbyPhase=lobbyPhase; lastPartySize=partySize; lastLobbyMode=lobbyMode;
+        bool enteringGame=index>=3 && lastPhase<3;
         lastPhase=index; lastMode=mode; lastOCR=ocrReady; lastAwaiting=awaiting;
+        if (enteringGame) ReleaseIdleViews();
         bool queue=lobbyPhase=="Matchmaking" || lobbyPhase=="ReadyCheck";
         // Matchmaking only changes the desktop timeline. In-game detection keeps its own phase IDs.
         int selected=index>=2?index+1:queue?2:index;
@@ -437,6 +613,7 @@ internal sealed partial class LeagueSkin {
             other?"当前模式不支持":index==2?"正在读取选人信息":"正在读取对局信息";
         Title.Text=index==0?"待机中":index==1?"等待对局":other?"未启用":!supported?"识别中":ocrReady?"生效中":"部分可用";
         signal1.Fill=Brush(supported && ocrReady?"#0AC8B9":other || index==0?"#A09B8C":index==1?"#F0BE52":"#C89B3C");
+        if (index>=3 && supported && adviceNote!=null) ApplyGameSignal(ocrReady);
         Description.Text=index==0?"打开客户端后，助手会自动识别游戏阶段。":index==1?"进入海克斯大乱斗后自动显示推荐。":
             other?"只在海克斯大乱斗中显示推荐。":!supported?"识别为海克斯大乱斗后，助手会自动显示推荐。":
             !ocrReady?"中文识别未就绪，选卡识别受限。":"";
@@ -457,13 +634,14 @@ internal sealed partial class LeagueSkin {
         Description.View.Visibility=String.IsNullOrEmpty(Description.Text)?Visibility.Collapsed:Visibility.Visible;
     }
     internal void Status(string state, bool ocrReady=false) {
+        if(state!="ready") AdviceNote(null);
         if(state!="ready") {
             Phase(-1);
             HeroSummary(null,0);
             Description.View.Visibility=Visibility.Visible;
-            Text("Headline").Text=state=="paused"?"推荐已暂停":state=="runtime-error"?"推荐服务未启动":
+            Text("Headline").Text=state=="paused"?"推荐已暂停":state=="runtime-error"?"助手后台未就绪":
                 state=="installing"?"正在安装中文识别":state=="stopping"?"正在停止识别":state=="starting"?"正在启动助手":
-                state=="checking"?"正在检测环境":state=="recovering"?"正在恢复推荐":state=="error"?"启动检查未完成":"中文识别未就绪";
+                state=="checking"?"正在检测环境":state=="recovering"?"正在恢复助手后台":state=="error"?"启动检查未完成":"中文识别未就绪";
         }
         Title.Text=state=="paused"?"已暂停":state=="starting"?"启动中":state=="recovering"?"恢复中":
             state=="checking"?"检测中":state=="installing"?"安装中":state=="stopping"?"停止中":
@@ -563,6 +741,10 @@ internal sealed partial class LeagueSkin {
         bool checking=binding=="正在核验";
         bool confirmed=enabled && !error && !checking && !String.IsNullOrWhiteSpace(binding) && !String.IsNullOrWhiteSpace(detail);
         bool missing=String.IsNullOrWhiteSpace(detail);
+        if (!checking) {
+            if(error)Report("link","L01",missing?"未找到联盟客户端，请打开联盟后重新检测。":"联动核验失败，请在游戏联动页重新检测。");
+            else Report("link");
+        }
         RequestLinkEnable=!checking && ((!enabled && !error) || (error && enabled && !missing));
         CheckRow(1,confirmed,checking?"检测中":error?"待修复":!enabled?"已关闭":missing?"未找到客户端":"需重新检测",
             checking?"正在核对客户端和启动项。":confirmed?"随联盟客户端启动":
@@ -582,6 +764,8 @@ internal sealed partial class LeagueSkin {
         DraftRankFrameWidth.Value=settings.draftRankFrameWidth;
         DraftRankFrameWidth.IsEnabled=settings.draftRankFrame;
         RecommendationSound.IsChecked=settings.recommendationSound;
+        if(settings.conflict) Report("settings","P07","设置已被其他窗口修改，已重新读取，请再改一次。");
+        else if(error && !settings.unreadable) Report("settings","P01","助手设置未保存，原文件保留，请稍后重试。");
         PopulatePreferences(settings,error);
     }
     internal void DataStatus(string version,string value,string detail,string cutoff=null,string batch=null) {
@@ -594,6 +778,7 @@ internal sealed partial class LeagueSkin {
         Text("DataPatch").Text=String.IsNullOrWhiteSpace(version)?"未读到数据版本":version;
         bool loaded=value=="已载入";
         dataAvailable=loaded;
+        if(!loaded && value=="读取失败") Report("data","D01","未读到本地胜率数据，请重新检查。");
         Text("ActiveDataState").Text=loaded?"本地数据可用":"数据不可用";
         CanRetryData=!loaded;
         dataHint=loaded?version+" · "+detail:!String.IsNullOrWhiteSpace(detail)?detail:"尚未确认胜率数据。";
@@ -614,7 +799,9 @@ internal sealed partial class LeagueSkin {
     }
     internal void DataResult(bool failed,bool pending,bool deferred) {
         if(!dataAvailable)return;
+        if(!failed) Report("data");
         if(failed) {
+            Report("data","D02","同步失败，已保留本地胜率数据。请重新检查。");
             DataNotice("上次同步失败，仍可使用本地数据。");
             CanRetryData=true;
             var action=HomeAction("Data");
@@ -876,7 +1063,7 @@ internal sealed partial class LeagueSkin {
             Metric(shared?observer.workingSetMiB:observer.privateWorkingSetMiB,"0.#"," MB")
             +"     CPU  "+Metric(observer.cpuPct,"0.###","%"));
     }
-    static SolidColorBrush Brush(string color) { return new SolidColorBrush((Color)ColorConverter.ConvertFromString(color)); }
+    static SolidColorBrush Brush(string color) { return RuneUI.Ink(color); }
 }
 
 [DataContract] internal sealed class PerfValues {
@@ -979,8 +1166,18 @@ internal sealed class CardLayoutsPage {
         layoutCount.Text = layouts.Length + " 套";
         Samples.ItemsSource=index.samples;
     }
+    string parkedKey;
+    internal void ReleaseTiles() {
+        if(tiles==null)return;
+        parkedKey=SelectedKey??saved;
+        tiles=null;
+        savedCard.Source=draftCard.Source=null;
+        Gallery.ItemsSource=null;
+    }
     internal void Open() {
         if(Samples.SelectedIndex<0)Samples.SelectedIndex=0;
+        else if(tiles==null && Samples.SelectedItem is CardPreviewSample)
+            LoadSample((CardPreviewSample)Samples.SelectedItem);
         FocusSelection();
     }
     void OnGalleryKeyDown(object sender, KeyEventArgs args) {
@@ -1009,7 +1206,7 @@ internal sealed class CardLayoutsPage {
     void LoadSample(CardPreviewSample sample) {
         try {
             var background=Load(sample.id+".png");
-            var draft=SelectedKey??saved;
+            var draft=SelectedKey??parkedKey??saved;
             var choices=new CardLayoutTile[layouts.Length];
             for(int i=0;i<layouts.Length;i++) {
                 var option=layouts[i];
@@ -1021,7 +1218,7 @@ internal sealed class CardLayoutsPage {
                 choices[i].MarkCurrent(saved);
             }
             sampleMode.Text=sample.height==90?"紧凑版 · 90 px":"正常版 · 180 px";
-            tiles=choices; Gallery.ItemsSource=choices; Gallery.SelectedValue=draft;
+            tiles=choices; Gallery.ItemsSource=choices; Gallery.SelectedValue=draft; parkedKey=null;
             Gallery.ScrollIntoView(Gallery.SelectedItem);
         } catch(Exception error) {
             Program.Log("card preview: "+error.Message);

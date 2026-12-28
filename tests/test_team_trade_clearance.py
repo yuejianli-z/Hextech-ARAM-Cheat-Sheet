@@ -82,6 +82,41 @@ class TradeClearance(unittest.TestCase):
         dock.content_scale=lambda *_:1.
         return dock
 
+    def test_transparent_team_rows_do_not_restart_the_shared_panel(self):
+        import win_overlay as win
+        from panel_plan import VisibilityWatch
+        dock = self.make_dock()
+        p = dock.panel
+        p.target_kind = 'client'
+        p.over_game, p.disabled, p.last_check = True, False, 0
+        p.pos, p.size, p.shown_at = (159,140), (241,425), 1
+        p.watch = VisibilityWatch()
+        with TemporaryDirectory() as tmp, patch.object(overlay, 'foreground', return_value=8), \
+                patch.object(da, 'hero_stats', side_effect=stats), \
+                patch.object(win.HEAVY_WORK, 'allow', return_value=True), \
+                patch.object(win, '_visibility_sample') as sampled, \
+                patch.object(win, 'bg_ratio', side_effect=[452/1536, 452/1536]):
+            path = Path(tmp)/'settings.json'
+            # The same HWND can go from explicit rows to narrow-screen fallback to rail.
+            for on_rows, margin in ((True, 510), (False, 0), (False, 510)):
+                path.write_text(json.dumps({'draft_team_on_rows':on_rows}), encoding='utf8')
+                dock.settings = overlay.read_game_settings(path)
+                dock.frame_target = (8,(margin,0,margin+1534,862),'client')
+                dock.panel.mon = dict(left=0,top=0,width=2560,height=1440)
+                dock.refresh_draft()
+                win.Panel._check_visible(p, 10)
+                win.Panel._check_visible(p, 11.1)
+                if on_rows or not margin:
+                    self.assertEqual(dock.draft_rail_slot, 'ranks')
+                    self.assertFalse(p.disabled)
+                    p._sct.grab.assert_not_called()
+                    p.hide.assert_not_called()
+                else:
+                    self.assertEqual(dock.draft_rail_slot, 'left')
+                    self.assertEqual(sampled.call_count, 2)
+                    self.assertTrue(p.disabled)
+                    p.hide.assert_called_once()
+
     def test_legacy_and_malformed_location_preferences_keep_auto_layout(self):
         with TemporaryDirectory() as tmp:
             path=Path(tmp)/'settings.json'

@@ -132,7 +132,8 @@ internal sealed partial class LeagueSkin {
         if(audition!=null){audition.Volume=s.volume/100.0; if(!s.recommendationSound)audition.Stop();}
         var label=Text("SettingFeedback");
         label.View.Foreground=Brush(error?"#E4AE9B":"#A09B8C");
-        label.Text=error?"未能保存，请重试":"更改自动保存";
+        if(s.unreadable)label.View.Foreground=Brush("#E4AE9B");
+        label.Text=s.conflict?"设置已变化，请再试":s.unreadable?"读取失败，暂用默认值":error?"未能保存，原设置保留":"更改自动保存";
         choiceLightStatus.Text=s.effect=="off"?"关闭推荐光效，保留胜率与套路信息。":
             "命中套路核心或持有胜率唯一最高时，"+(s.effect=="full"?"播放入场光效，随后显示星光。":"只显示静态提示。");
         try {

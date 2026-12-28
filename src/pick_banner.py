@@ -93,13 +93,14 @@ class _Banner:
     def s(x):
         return round(2*x)
 
-    def __init__(self, width, paint, *, surface=None, bottom=174, show_lights=True):
-        if surface is None:
+    def __init__(self, width, paint, *, surface=None, blank_height=None, bottom=174, show_lights=True):
+        if surface is None and blank_height is None:
             surface = _ground(width, paint)
-        self.height = surface.height / 2
+        self.height = surface.height / 2 if surface is not None else blank_height
         self.top = bottom - self.height
         self.image = Image.new('RGBA', (2*width, self.s(bottom)))
-        self.image.paste(surface, (0, self.s(self.top)))
+        if surface is not None:
+            self.image.paste(surface, (0, self.s(self.top)))
         self.draw = ImageDraw.Draw(self.image)
         self.paint = paint
         self.metal = _PALETTE[paint][0]
@@ -266,7 +267,25 @@ def _veil_fallback(paint):
 def _veil_layers(count, paint):
     mask, mix, wash = _veil_geometry(count)
     border = _make_ground(mask.width, paint, PICK_BODY).resize(mask.size, Image.Resampling.BOX)
-    return mask, mix, _veil_fallback(paint), wash, border
+    # The 280-column edge ramp shrinks to 140 after BOX resampling.
+    # Retain those ends, the two rules and one exact interior column.
+    # Interior RGB is constant across each row, even for prismatic.
+    w, h = border.size
+    edges = (border.crop((0, 0, 140, h)), border.crop((w-140, 0, w, h)),
+             border.crop((140, 0, 141, h)), border.crop((140, 0, w-140, 2)),
+             border.crop((140, h-2, w-140, h)))
+    return mask, mix, _veil_fallback(paint), wash, edges
+
+
+def _restore_border(edges, size):
+    left, right, column, top, bottom = edges
+    w, h = size
+    tint = column.resize(size, Image.Resampling.NEAREST)
+    tint.paste(left)
+    tint.paste(right, (w-right.width, 0))
+    tint.paste(top, (left.width, 0))
+    tint.paste(bottom, (left.width, h-bottom.height))
+    return tint
 
 
 def _reflected_light(samples, mix):
@@ -308,7 +327,7 @@ def _ambient_body(count, paint, samples, ink):
     del light
     body.putalpha(mask)
     top = 2 * (PICK_BOTTOM-PICK_BODY)
-    field = ink.crop((0, top, ink.width, ink.height)).getchannel('A')
+    field = ink.getchannel('A').crop((0, top, ink.width, ink.height))
     field = field.resize((mask.width//2, 66), Image.Resampling.BOX)
     cover = field.filter(ImageFilter.GaussianBlur(6.5)).point(lambda a: min(255, a*255/68))
     alpha = Image.composite(Image.new('L', mask.size, 179), wash,
@@ -319,10 +338,9 @@ def _ambient_body(count, paint, samples, ink):
         x = np.arange(mask.width)
         u = np.minimum(x, mask.width-1-x) * 100 / (mask.width-1)
         alpha.paste(Image.fromarray(np.interp(u, stops, values)[None, :].astype('uint8')), (0, row))
-    tint = border.copy()
+    tint = _restore_border(border, mask.size)
     tint.putalpha(alpha)
-    body.alpha_composite(tint)
-    return body
+    return Image.alpha_composite(body, tint)
 
 
 def render_pick_banner(routes, index, width, scale, height_limit, columns, slot_matches,
@@ -350,7 +368,7 @@ def render_pick_banner(routes, index, width, scale, height_limit, columns, slot_
         raise ValueError('Unsupported paint')
     held = progress.held if progress else frozenset()
     hits = {m.rune_id for m in slot_matches if m and any(i==index for i,_ in m.routes)}
-    card = _Banner(span, paint, surface=Image.new('RGBA', (2*span, 2*PICK_BODY)),
+    card = _Banner(span, paint, blank_height=PICK_BODY,
                    bottom=PICK_BOTTOM, show_lights=show_lights)
     x = span/2
     wing = x-center/2-(159 if count==3 else 185)
@@ -375,5 +393,9 @@ def render_pick_banner(routes, index, width, scale, height_limit, columns, slot_
     body = _ambient_body(count, paint, ambient_samples, card.image)
     result = Image.new('RGBA', card.image.size)
     result.paste(body.resize((span*2, PICK_BODY*2), Image.Resampling.BILINEAR), (0, card.s(card.top)))
-    result.alpha_composite(card.image)
-    return result.resize((round(span*z), round(PICK_BOTTOM*z)), Image.Resampling.LANCZOS), spots
+    # A full-canvas composite needs no destination crop or copy-back.
+    result = Image.alpha_composite(result, card.image)
+    size = round(span*z), round(PICK_BOTTOM*z)
+    if result.size != size:
+        result = result.resize(size, Image.Resampling.LANCZOS)
+    return result, spots

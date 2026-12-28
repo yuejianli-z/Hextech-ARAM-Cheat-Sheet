@@ -166,6 +166,8 @@
      <TextBlock x:Name="CaptionTitle" Text="海斗小抄" FontSize="18" LineHeight="26" FontWeight="Bold" VerticalAlignment="Center" Margin="9,0,0,0"/>
     </StackPanel>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+     <TextBlock x:Name="ReportLabel" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Foreground="#E2BF78"/>
+     <Button x:Name="CopyReport" Style="{StaticResource Action}" Margin="8,0,14,0" Padding="10,3" FontSize="13" MinHeight="28" Foreground="#E2BF78" Background="#66071019" BorderBrush="#887C643E" Content="复制诊断信息" Visibility="Collapsed"/>
      <Button x:Name="Minimize" Style="{StaticResource Chrome}" ToolTip="最小化至托盘" AutomationProperties.Name="最小化至托盘"><Path Data="M 2,6 L 12,6" Stroke="{Binding Foreground,RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14"/></Button>
      <Button x:Name="Close" Style="{StaticResource CloseChrome}" ToolTip="关闭窗口并收起到托盘" AutomationProperties.Name="关闭窗口并收起到托盘"><Path Data="M 3,3 L 11,11 M 11,3 L 3,11" Stroke="{Binding Foreground,RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14"/></Button>
     </StackPanel>
@@ -322,7 +324,7 @@ SOFTWARE.
     <Grid MinHeight="{Binding ViewportHeight, ElementName=ContentScroll}">
      <Grid x:Name="MainContent" MaxWidth="764" MinHeight="260" Margin="28,20,28,36" VerticalAlignment="Center">
       <StackPanel x:Name="StatusView">
-       <Grid x:Name="HeroRegion" Height="164">
+       <Grid x:Name="HeroRegion" MinHeight="164">
         <StackPanel x:Name="Summary" Width="354" VerticalAlignment="Center" HorizontalAlignment="Left">
  <StackPanel Orientation="Horizontal">
   <Ellipse x:Name="Signal1" Width="12" Height="12" Fill="#A09B8C" Margin="0,1,12,0">

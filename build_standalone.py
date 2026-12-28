@@ -23,7 +23,7 @@ SEED_094 = '9853194e0d577d08ccf443d370fae521acf9eb84c29fab805204eaa655dda9d7'
 SEED_086 = '41322a54674a8db9cfb8e5bdee212fe8d104f03a66e0f73168b31d0281c74c97'
 RESOURCE_UPDATE = 'mvp/vision/resource_update.py'
 APP_VERSION_URL = 'https://raw.githubusercontent.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/main/assistant-latest.json'
-CS = ('RuneDesktop', 'DesktopAccess', 'RuneSkin', 'RunePreferences', 'RuneLibraryData',
+CS = ('RuneDesktop', 'DesktopAccess', 'LaunchIssue', 'RuneSkin', 'RunePreferences', 'RuneLibraryData',
       'RuneLibrary', 'RuneEditor', 'LeagueTrayRenderer', 'TrayPopupPlacement',
       'StandaloneBundle', 'LeagueAutoStart', 'LeagueClientBinding', 'LeagueLinkSetup',
       'StartupNotification', 'RunePicker', 'AssistantUpdate', 'RuneStar', 'Uninstall', 'UninstallPanel', 'DownloadCleanup')
@@ -39,8 +39,7 @@ def application_checksums(records):
     lines = {}
     for row in records:
         name = row['path']
-        script = name.startswith('mvp/') and (name.endswith(('.py', '.js', '.ps1', '.manifest'))
-                                             or name == 'mvp/package.json')
+        script = name.startswith('mvp/') and name.endswith(('.py', '.js', '.ps1', '.manifest', '.json'))
         runtime = name.startswith('runtime/') and name.lower().endswith(
             ('.exe', '.dll', '.pyd', '.zip', '.py', '.pth', '._pth'))
         if not (script or runtime):
@@ -210,7 +209,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from this tag')
     parser.add_argument('--sha256', required=True, help='Expected SHA-256 from this release')
-    parser.add_argument('--version', default='0.2.28')
+    parser.add_argument('--version', default='0.2.38')
     parser.add_argument('--check', action='store_true', help='Check unpacking and run offline tests')
     opts = parser.parse_args()
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 14):

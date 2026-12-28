@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using System.IO.Compression;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
@@ -32,33 +32,43 @@ internal static partial class LeagueAutoStart {
     static string Hash(Stream stream) {
         using (var sha=SHA256.Create()) return Convert.ToBase64String(sha.ComputeHash(stream));
     }
-    static string HashFile(string path) { using (var file=File.OpenRead(path)) return Hash(file); }
-    static string InstallFile(Stream source,string path,bool replace=true) {
+    // Reuse an exact copy. A name or a version is not proof of ownership.
+    static void CheckCopy(string path,string expected) {
+        if (ManagedRetirement.CopyHash(path)!=expected)
+            throw new InvalidDataException("安装目录中已有不同的 "+Path.GetFileName(path)+"，已保留原文件。");
+    }
+    static string InstallFile(Stream source,string path) {
         string hash=Hash(source);
         if (File.Exists(path)) {
-            if (HashFile(path)==hash) return hash;
-            if (!replace) throw new IOException("目标位置已有不同的联动程序，已保留原文件。");
+            CheckCopy(path,hash);
+            return hash;
         }
         string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+        bool created=false;
         try {
             source.Position=0;
-            using (var file=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+            using (var file=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                created=true;
                 source.CopyTo(file);
-            if (HashFile(temp)!=hash) throw new IOException("本地副本校验失败。");
-            if (replace && File.Exists(path)) File.Replace(temp,path,null);
-            else File.Move(temp,path);
+            }
+            if (ManagedRetirement.CopyHash(temp)!=hash) throw new IOException("本地副本校验失败。");
+            // Never overwrite a destination that appeared while copying.
+            File.Move(temp,path);
+            created=false;
             return hash;
-        } finally { if (File.Exists(temp)) File.Delete(temp); }
+        } finally { if (created && File.Exists(temp)) File.Delete(temp); }
     }
     static void InstallFiles(bool manualCopy=false) {
         StandaloneBundle.VerifyForInstall();
-        Directory.CreateDirectory(AppDir);
-        string desktopHash=null,linkHash;
-        if (!SamePath(Executable,Installed)) {
-            using (var source=File.OpenRead(Executable)) desktopHash=InstallFile(source,Installed);
+        using (ManagedRetirement.PinInstallDirectory(AppDir,true)) {
+            string desktopHash=null,linkHash;
+            if (!SamePath(Executable,Installed)) {
+                if (File.Exists(Helper)) using (var link=EmbeddedLink()) CheckCopy(Helper,Hash(link));
+                using (var source=File.OpenRead(Executable)) desktopHash=InstallFile(source,Installed);
+            }
+            using (var stream=EmbeddedLink()) linkHash=InstallFile(stream,Helper);
+            if (manualCopy && desktopHash!=null) ManagedRetirement.RecordCopy(AppDir,desktopHash,linkHash);
         }
-        using (var stream=EmbeddedLink()) linkHash=InstallFile(stream,Helper);
-        if (manualCopy && desktopHash!=null) ManagedRetirement.RecordCopy(AppDir,desktopHash,linkHash);
     }
     const string ShortcutName = "海斗小抄";
     const string DesktopCreated = "DesktopShortcutCreated";
@@ -462,18 +472,25 @@ internal static partial class LeagueAutoStart {
     static LinkState ChangeLink(bool? request,string image) {
         if (request!=false && NewerInstalled()) return new LinkState("请从开始菜单打开新版助手",false);
         if (request==null && ReadLaunchChoice()==LaunchChoice.Disabled) return new LinkState("已关闭",false);
-        if (request==false) {
-            SaveLaunchChoice(LaunchChoice.Disabled);
-            StopHelper();
-        }
         dynamic service=Scheduler(), folder=service.GetFolder("\\");
         dynamic old=LoginTask(folder);
         string previous=LinkPath();
         LegacyRegistration legacy=InspectLegacy(folder,image,request==null);
         if (request==false) {
-            if (old!=null) folder.DeleteTask(LinkName,0);
-            if (legacy.Issue==null) RetireOldLink(folder,legacy);
-            return new LinkState(legacy.Issue==null?"已关闭":"已关闭，"+legacy.Issue,false);
+            // Both the explicit switch and uninstallation come through here.
+            // Check ownership before changing the preference or stopping anything.
+            string before=CheckLinkRemoval(folder,old,previous,legacy);
+            SaveLaunchChoice(LaunchChoice.Disabled);
+            try {
+                StopHelper();
+                if (before!=CheckLinkRemoval(folder,LoginTask(folder),previous,legacy))
+                    throw new InvalidOperationException("启动项已变化。");
+                if (old!=null) folder.DeleteTask(LinkName,0);
+                RetireOldLink(folder,legacy);
+                return new LinkState("已关闭",false);
+            } catch (Exception error) {
+                throw new InvalidOperationException("联动开关已设为关闭，尚未完全解除联动。请重新检测。",error);
+            }
         }
         if (legacy.Issue!=null) return new LinkState(legacy.Issue,true,true);
         // A previously registered task disappearing is different from a first install.
@@ -554,6 +571,36 @@ internal static partial class LeagueAutoStart {
         try { restore(); }
         catch (Exception) { failures+=(failures.Length==0 ? "" : "、")+step; }
     }
+    static void CheckLinkValue(string path,string name,string expected) {
+        using (var key=Registry.CurrentUser.OpenSubKey(path)) {
+            object raw=key==null?null:key.GetValue(name,null,RegistryValueOptions.DoNotExpandEnvironmentNames);
+            if (!Object.Equals(raw,expected)) throw new InvalidOperationException("启动登记已变化或无法核实，已保留。");
+        }
+    }
+    static string CheckLinkRemoval(dynamic folder,dynamic task,string previous,LegacyRegistration legacy) {
+        if (legacy.Issue!=null) throw new InvalidOperationException(legacy.Issue);
+        CheckLinkValue(PreferenceKey,LinkTarget,previous);
+        CheckLinkValue(PreferenceKey,ClientTarget,legacy.Target);
+        CheckLinkValue(RunKey,RunName,legacy.Command);
+        dynamic prior=ClientTask(folder);
+        if (legacy.Target==null ? prior!=null :
+                prior==null || String.IsNullOrWhiteSpace(legacy.Xml) || (string)prior.Xml!=legacy.Xml)
+            throw new InvalidOperationException("旧版联动任务与登记不一致，已保留。");
+        if (previous!=null && !SamePath(previous,Helper) && !IsOldAssistantLink(previous))
+            throw new InvalidOperationException("启动联动指向其他位置，已保留。");
+        if (task==null) {
+            if (previous==null && MutexExists(LinkMutex))
+                throw new InvalidOperationException("无法确认正在运行的联动程序，已保留。");
+            return null;
+        }
+        // Older releases set WorkingDirectory to their own version folder.
+        dynamic d=task.Definition;
+        if (previous==null || !ValidAction(task,previous) ||
+                !SamePath((string)d.Actions[1].WorkingDirectory,Path.GetDirectoryName(previous)) ||
+                (int)d.Triggers.Count!=1 || (int)d.Triggers[1].Type!=9 || String.IsNullOrWhiteSpace((string)task.Xml))
+            throw new InvalidOperationException("登录任务与登记不一致，已保留。");
+        return (string)task.Xml;
+    }
 
     // Only verified release files are promoted, under our managed per-user root.
     // No installer command line accepts a path, a URL, or a deletion target.
@@ -615,7 +662,8 @@ internal static partial class LeagueAutoStart {
                 if (NewerInstalled()) throw new OlderPackageException();
                 if (File.Exists(Helper)) CheckAppFolder(Helper);
                 StandaloneBundle.VerifyForInstall();
-                using (var source=EmbeddedLink()) InstallFile(source,Helper,false);
+                using (ManagedRetirement.PinInstallDirectory(AppDir,false))
+                using (var source=EmbeddedLink()) InstallFile(source,Helper);
             } finally { guard.ReleaseMutex(); }
         }
     }
@@ -720,6 +768,7 @@ internal static partial class LeagueAutoStart {
 // workers and singleton before allowing the verified replacement to start.
 internal sealed class UpgradeHandoff : IDisposable {
     internal const string Argument="--activate-upgrade";
+    internal const string ApprovedArgument="--confirmed-upgrade";
     internal const string Busy=@"Local\LOLHextechAssistant.Upgrade.v1";
     internal static UpgradeHandoff Outgoing,Incoming;
     internal static bool Pending { get { return Incoming!=null; } }
@@ -772,7 +821,7 @@ internal sealed class UpgradeHandoff : IDisposable {
     }
     internal void Abort() { stop.Set(); }
     internal bool Cancelled { get { return stop.WaitOne(0); } }
-    internal static UpgradeHandoff Prepare(Version expected,Action<int> progress,CancellationToken token,AssistantUpdate.Result offer = null) {
+    internal static UpgradeHandoff Prepare(Version expected,Action<int> progress,CancellationToken token,AssistantUpdate.Result offer = null,Action<long> bytes=null) {
         string nonce=Guid.NewGuid().ToString("N");
         string dir=Path.Combine(LeagueAutoStart.UpgradeRoot(expected),".download-"+nonce);
         string file=null;
@@ -780,7 +829,7 @@ internal sealed class UpgradeHandoff : IDisposable {
         try {
             Directory.CreateDirectory(dir);
             string digest;
-            file=AssistantUpdate.StageUpgrade(expected,dir,progress,token,out digest,offer,Program.Log);
+            file=AssistantUpdate.StageUpgrade(expected,dir,progress,token,out digest,offer,Program.Log,bytes);
             token.ThrowIfCancellationRequested();
             ManagedRetirement.RecordCurrent();
             token.ThrowIfCancellationRequested();
@@ -809,6 +858,33 @@ internal sealed class UpgradeHandoff : IDisposable {
             if (child.HasExited) return signal.WaitOne(0);
         }
         return signal.WaitOne(0);
+    }
+    // Compatibility for a non-elevated old coordinator. Its child must remain
+    // alive until commit, even while Windows asks the player for consent.
+    internal static int RequestConsent(string nonce) {
+        Guid id;
+        if (!Guid.TryParseExact(nonce,"N",out id) || !InProgress || !LeagueAutoStart.IsManagedDesktop)
+            return 2;
+        using (var handoff=new UpgradeHandoff(nonce,false)) {
+            if (handoff.Cancelled || handoff.ready.WaitOne(0) || handoff.go.WaitOne(0)) return 2;
+            string path=LeagueAutoStart.CheckedDesktopPath();
+            using (var image=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+                var cmd=new ProcessStartInfo(path,ApprovedArgument+" "+id.ToString("N")) {
+                    UseShellExecute=true,Verb="runas",WorkingDirectory=Path.GetDirectoryName(path)
+                };
+                try { handoff.child=Process.Start(cmd); }
+                catch (System.ComponentModel.Win32Exception error) {
+                    Program.Log("upgrade consent: "+error.NativeErrorCode);
+                    return 2;
+                }
+            }
+            if (handoff.child==null) return 2;
+            while (!handoff.Cancelled) {
+                if (handoff.committed.WaitOne(250)) return 0;
+                if (handoff.child.HasExited) return handoff.committed.WaitOne(0)?0:2;
+            }
+            return 2;
+        }
     }
     internal static int Activate(string nonce,Func<int> run) {
         using (var next=new UpgradeHandoff(nonce,false)) {
@@ -944,6 +1020,35 @@ internal static partial class ManagedRetirement {
         Version v;
         Require(Version.TryParse(s,out v) && v.Build>=0 && v.Revision<0 && v.ToString()==s);
         return v;
+    }
+    // Pin the parent before creating each single component. Opening an existing
+    // component with Plan.Pin rejects links without following them to a child.
+    internal static IDisposable PinInstallDirectory(string dir,bool create) {
+        var pin=new Plan();
+        try {
+            Label(Path.GetFileName(dir));
+            Require(Names.Equals(Path.GetDirectoryName(dir),Home));
+            if (create) {
+                pin.Pin(Local,false);
+                foreach (string folder in new[]{Path.GetDirectoryName(Home),Home,dir}) {
+                    Directory.CreateDirectory(folder);
+                    pin.Pin(folder,false);
+                }
+            } else pin.Pin(dir,false);
+            return pin;
+        } catch (InvalidDataException error) {
+            pin.Dispose();
+            throw new InvalidDataException("安装目录无法安全核验，请检查目录或链接。",error);
+        } catch { pin.Dispose(); throw; }
+    }
+    internal static string CopyHash(string path) {
+        try {
+            using (var h=Lock(path,false,false))
+            using (var file=new FileStream(h,FileAccess.Read))
+            using (var sha=SHA256.Create()) return Convert.ToBase64String(sha.ComputeHash(file));
+        } catch (InvalidDataException error) {
+            throw new InvalidDataException("无法核验安装文件，已停止复制。",error);
+        }
     }
     static bool Under(string p,string root) {
         return Names.Equals(p,root) || p.StartsWith(root.TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase);
@@ -1116,6 +1221,10 @@ internal static partial class ManagedRetirement {
             Exe="7484f6ab1671d044c3503916d949acd7c48630b0a8993bdd747fcfbdd6ea0e19",
             Id="905fce86ec7265bf61bf7074e74d3c91d7d6a60b194323892219dd2998310ef2",
             Manifest="b2306abbbd37ab07ef791d9be6ad343cfd63261d3e3e5d17393d78a3b235f6f0" };
+        if (label=="0.2.28") return new Stamp { Label=label, Link="a4ca8498d70d80d986e8af256ccd3bfc6add9b7c53f7ffec31bffc7ee72a3613",
+            Exe="1045a6f71d91260e171ff85460936a95ea5523a4782e9f4ea8b6e04523260609",
+            Id="0ba5c1b6112ba8b94a576e5de8c56a6faadb73c3d9dc9d93e97f8e61b191fe92",
+            Manifest="ec39d722488ff5e2497039273b3644b4aa64b04e364cd5f3f78d339c5bd977c5" };
         if (label=="0.2.27") return new Stamp { Label=label, Link="a4ca8498d70d80d986e8af256ccd3bfc6add9b7c53f7ffec31bffc7ee72a3613",
             Exe="c424b3ff9025b18bec67cc6fe91b7c1a3f6dc7e98f8d8291a82fc2cbe5799d7f",
             Id="28f57a4db37094e142f4dea986e42797c324d32ee78296fd95739c8f2dc82142",
@@ -1208,7 +1317,8 @@ internal static partial class ManagedRetirement {
         SafeFileHandle h=CreateFile(path,(dir?Attributes:ReadData)|(remove?Remove:0),
             dir?3u:(remove?0u:1u),IntPtr.Zero,3,OpenFlags,IntPtr.Zero);
         try {
-            Require(!h.IsInvalid);
+            if (h.IsInvalid) throw new InvalidDataException("unverified retirement target",
+                new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
             Ordinary(h,dir);
             if (remove) CheckStreams(path);
             return h;
@@ -1636,7 +1746,8 @@ internal static partial class ManagedRetirement {
     internal static void Sweep(Func<bool> stillIdle) { SweepOnce(stillIdle); }
     // False permits a bounded retry by the caller. Never spin here or start
     // a worker that can outlive the current desktop.
-    internal static bool SweepOnce(Func<bool> stillIdle) {
+    internal static bool SweepOnce(Func<bool> stillIdle) { return SweepWithReport(stillIdle,null); }
+    internal static bool SweepWithReport(Func<bool> stillIdle,List<string> removed) {
         if (Interlocked.Exchange(ref busy,1)!=0) return false;
         try {
             if (stillIdle!=null && !stillIdle()) return false;
@@ -1655,6 +1766,8 @@ internal static partial class ManagedRetirement {
                     Version version;
                     if (!Version.TryParse(Path.GetFileName(old),out version)) continue;
                     if (TryOld(current,old,dirs,stillIdle)) {
+                        // Only a committed program removal counts. Detached caches never do.
+                        if (removed!=null) removed.Add(Path.GetFileName(old));
                         Program.Log("retired managed version "+Path.GetFileName(old));
                         dirs=Catalog();
                     }

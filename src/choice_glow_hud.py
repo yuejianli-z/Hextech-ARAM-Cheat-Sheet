@@ -526,6 +526,7 @@ class ChoiceLights:
         self.detection_confirmed_at = None
         self.layout_pause_at = None
         self.warmer = None
+        self._idle_retire = None
         # UI owns the admission state. Only the work list crosses threads.
         self._warm_lock = Lock()
         self._warm_pending = {}
@@ -689,6 +690,22 @@ class ChoiceLights:
                 self._warm_retire = square.retire_replaced, (current,self.retire_cancel), {}
         if pending or retire:
             self._start_warmer()
+        # Limit the optional pass to shared samples. Keep normal cleanup
+        # on the prewarm worker. A previously used
+        # slot that has no card in the next offer can release idle decoders
+        # in parallel. Never create a worker, chain jobs or wait on the UI.
+        if (pending and retire and any(groups.values()) and self.retire_cancel is not None
+                and (self._idle_retire is None or self._idle_retire.done())):
+            occupied = {pair[2] for pair in pairs}
+            for i, glow in enumerate(self.slots):
+                if i in occupied or glow.worker is None:
+                    continue
+                try:
+                    self._idle_retire = glow.worker.submit(
+                        square.retire_idle, current, self.retire_cancel)
+                except (RuntimeError, OSError):
+                    pass
+                break
 
     def wait_first(self, timeout):
         """Wake the UI as soon as one initial frame is ready, at most one tick."""

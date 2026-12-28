@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Web.Script.Serialization;
+using System.Xml;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -37,7 +38,8 @@ internal sealed partial class RuneLibrary {
     readonly string myFile=Path.Combine(Program.Profile,"personal-playbooks.json");
     readonly JavaScriptSerializer json=new JavaScriptSerializer{MaxJsonLength=8*1024*1024};
     List<Plan> mine=new List<Plan>();
-    string loaded,selectionTitle;
+    byte[] loaded;
+    string selectionTitle;
     Plan edit;
     TextBox titleField,howField;
     TextBlock error;
@@ -47,19 +49,64 @@ internal sealed partial class RuneLibrary {
     int slot;
     static readonly string[] fieldNames={"核心符文","备选符文","出装顺序","备选装备"};
     static readonly int[] max=new[]{4,8,6,6};
-    string ReadFile(){return File.Exists(myFile)?File.ReadAllText(myFile,Encoding.UTF8):null;}
+    static int PositiveId(XmlElement value){
+        int id;
+        if(value==null || value.GetAttribute("type")!="number" ||
+           !Int32.TryParse(value.InnerText,System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out id) || id<=0)
+            throw new InvalidDataException();
+        return id;
+    }
+    static List<Plan> ReadBook(byte[] bytes){
+        // The permissive serializer fills missing members and coerces strings.
+        // Reject ambiguous or newer files before allowing a rewrite.
+        var root=ShortcutSettings.ReadProfileObject(bytes,new XmlDocument());
+        var routes=ShortcutSettings.Member(root,"routes");
+        if(root.ChildNodes.Count!=2 || PositiveId(ShortcutSettings.Member(root,"version"))!=1 || routes==null || routes.GetAttribute("type")!="array")
+            throw new InvalidDataException();
+        var plans=new List<Plan>();
+        var ids=new HashSet<string>(StringComparer.Ordinal);
+        foreach(XmlElement row in routes.ChildNodes){
+            if(row.GetAttribute("type")!="object")throw new InvalidDataException();
+            var plan=new Plan();
+            foreach(XmlElement field in row.ChildNodes){
+                string name=ShortcutSettings.JsonName(field),type=field.GetAttribute("type"),value=field.InnerText;
+                switch(name){
+                    case "heroId":plan.heroId=PositiveId(field);break;
+                    case "id":case "title":case "how":
+                        if(type!="string")throw new InvalidDataException();
+                        if(name=="id")plan.id=value;
+                        else if(name=="title")plan.title=value;
+                        else plan.how=value;
+                        break;
+                    case "enabled":case "isDefault":
+                        if(type!="boolean")throw new InvalidDataException();
+                        if(name=="enabled")plan.enabled=value=="true";
+                        else plan.isDefault=value=="true";
+                        break;
+                    case "runes":case "backup":case "items":case "itemAlternatives":
+                        if(type!="array")throw new InvalidDataException();
+                        var list=plan.Slots(name=="runes"?0:name=="backup"?1:name=="items"?2:3);
+                        foreach(XmlElement item in field.ChildNodes)list.Add(PositiveId(item));
+                        break;
+                    default:throw new InvalidDataException();
+                }
+            }
+            if(plan.heroId<=0 || String.IsNullOrWhiteSpace(plan.title) ||
+               !System.Text.RegularExpressions.Regex.IsMatch(plan.id,@"\Auser-[A-Za-z0-9-]{1,64}\z") || !ids.Add(plan.id))
+                throw new InvalidDataException();
+            plans.Add(plan);
+        }
+        return plans;
+    }
     bool unreadable;
     void LoadMine(){
         try {
-            loaded=ReadFile();
-            var book=loaded==null?new PrivateBook():json.Deserialize<PrivateBook>(loaded);
-            if(book==null || book.version!=1 || book.routes==null ||
-               book.routes.Any(p=>p==null || string.IsNullOrEmpty(p.id)||!p.id.StartsWith("user-")||
-               p.runes==null || p.backup==null || p.items==null || p.itemAlternatives==null) ||
-               book.routes.Select(p=>p.id).Distinct().Count()!=book.routes.Count)throw new InvalidDataException();
-            mine=book.routes;unreadable=false;
+            byte[] current=File.Exists(myFile)?File.ReadAllBytes(myFile):null;
+            if(!unreadable && loaded!=null && current!=null && loaded.SequenceEqual(current))return;
+            mine=current==null?new List<Plan>():ReadBook(current);
+            loaded=current;unreadable=false;
         } catch(Exception e) {
-            Program.Log("private book: "+e.Message);mine=new List<Plan>();unreadable=true;
+            Program.Log("private book: "+e.GetType().Name);mine=new List<Plan>();unreadable=true;
         }
     }
     bool Stale(Plan p){
@@ -190,12 +237,31 @@ internal sealed partial class RuneLibrary {
             Put(row,slots,1);groups.Children.Add(row);
         }
     }
+    internal Action<bool> PlanSaveError { get; set; }
+    // The game reader folds whitespace and skips non-printable plans. Check
+    // whole code points, including emoji outside the BMP, before writing.
+    static bool HasHiddenText(string text){
+        for(int i=0;i<text.Length;i++){
+            if(Char.IsWhiteSpace(text[i]))continue;
+            switch(Char.GetUnicodeCategory(text,i)){
+                case System.Globalization.UnicodeCategory.Control:
+                case System.Globalization.UnicodeCategory.Format:
+                case System.Globalization.UnicodeCategory.PrivateUse:
+                case System.Globalization.UnicodeCategory.Surrogate:
+                    return true;
+            }
+            if(Char.IsSurrogatePair(text,i))i++;
+        }
+        return false;
+    }
     void SavePlan(bool enable,bool delete){
         edit.title=titleField.Text.Trim();edit.how=howField.Text.Trim();
         edit.enabled=enable; edit.isDefault=enable && makeDefault.IsChecked==true;
         if(!delete){
             if(edit.title.Length==0||edit.title.Length>18){Warning("请填写 1 至 18 个字的套路名。");titleField.Focus();return;}
             if(edit.how.Length>120){Warning("玩法说明最多 120 字。");return;}
+            if(HasHiddenText(edit.title)){Warning("套路名含不可见字符，请重新输入名称。");titleField.Focus();return;}
+            if(HasHiddenText(edit.how)){Warning("玩法说明含不可见字符，请重新输入说明。");howField.Focus();return;}
             if(enable && edit.runes.Count==0){Warning("请先添加一枚核心符文，或存为草稿。");Pick(0);return;}
             if(enable && Stale(edit)){Warning("请移除本期失效的符文或装备。");return;}
             if(edit.runes.Concat(edit.backup).Distinct().Count()!=edit.runes.Count+edit.backup.Count){Warning("核心和备选符文不能重复。");return;}
@@ -203,19 +269,26 @@ internal sealed partial class RuneLibrary {
         }
         string tmp=myFile+"."+Guid.NewGuid().ToString("N")+".tmp";
         try {
-            if(ReadFile()!=loaded){Warning("个人套路文件已变更。请重新打开助手后再编辑。");return;}
             var next=json.Deserialize<List<Plan>>(json.Serialize(mine));
             next.RemoveAll(r=>r.id==edit.id);
             if(!delete){
                 if(edit.isDefault)foreach(var plan in next.Where(p=>p.heroId==edit.heroId))plan.isDefault=false;
                 next.Insert(0,edit);
             }
-            string output=json.Serialize(new PrivateBook{routes=next});
-            File.WriteAllText(tmp,output,new UTF8Encoding(false));
-            if(loaded==null)File.Move(tmp,myFile);else File.Replace(tmp,myFile,myFile+".bak");
+            byte[] output=new UTF8Encoding(false,true).GetBytes(json.Serialize(new PrivateBook{routes=next}));
+            File.WriteAllBytes(tmp,output);
+            if(!ShortcutSettings.CommitProfile(myFile,tmp,loaded,myFile+".bak")){
+                Warning("个人套路文件已变更，请重新打开数据库后再编辑。");return;
+            }
             loaded=output;mine=next;
-        }catch(Exception ex){Program.Log("save plan: "+ex.Message);Warning("保存失败，原文件已保留。");return;}
-        finally {try {if(File.Exists(tmp))File.Delete(tmp);}catch(IOException){}}
+        }catch(Exception ex){
+            Program.Log("save plan: "+ex.GetType().Name);
+            Warning("保存失败，原文件已保留，请稍后重试。");
+            if(PlanSaveError!=null)PlanSaveError(true);
+            return;
+        }
+        finally {try {if(File.Exists(tmp))File.Delete(tmp);}catch(IOException){}catch(UnauthorizedAccessException){}}
+        if(PlanSaveError!=null)PlanSaveError(false);
         Finish(delete?"":edit.id);
     }
     void Finish(string id){

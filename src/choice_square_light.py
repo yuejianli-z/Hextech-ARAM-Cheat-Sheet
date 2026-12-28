@@ -324,18 +324,31 @@ class _SharedSample:
 _source = _EntryCache(_SharedSample, 4)
 
 
+def retire_idle(active, cancelled):
+    """Optional early pass. A busy decoder must never hold up the new offer."""
+    _retire_unused(active, cancelled, blocking=False)
+
+
 def retire_replaced(active, cancelled):
     """Drop only inactive entry streams, never the rim or a submitted frame."""
+    _retire_unused(active, cancelled, blocking=True)
+
+
+def _retire_unused(active, cancelled, *, blocking):
     for (signal, tier), lock in _locks.items():
         if tier is None or (signal, tier) in active:
             continue
         if cancelled.is_set():
             return
-        with lock:
+        if not lock.acquire(blocking=blocking):
+            continue
+        try:
             if cancelled.is_set():
                 return
             _source.discard(signal, tier)
             _film.discard(CLIPS[signal][0], tier)
+        finally:
+            lock.release()
 
 
 def release_entry_cache(*, anchors=False, cancelled=None):
@@ -522,7 +535,27 @@ def _entry_projection(pixels,width,height,*,fallback=None):
     return cv2.resize(pixels,(w,h),interpolation=cv2.INTER_LINEAR)
 
 
-def _entry_upload(pixels,width,height,bounds):
+def _compact_entry(content, size):
+    """Queue a private inset. The compositor restores the original transparent margins."""
+    h,w=content.shape[:2]
+    if content.nbytes<=4*1024*1024:
+        return None
+    # The beam moves. Check every BGRA bit in the proposed strips, falling
+    # back to a smaller margin (or the original layer) on wide flashes.
+    words=content.view(np.int32).reshape(h,w)
+    nz=getattr(cv2,'hasNonZero',cv2.countNonZero)
+    x=w//4
+    if nz(words[:,:x]):
+        x=w//6
+        if nz(words[:,:x]):
+            return None
+    y=h//5
+    if nz(words[:y,x:]):
+        y=0
+    return InsetLayer(size,(x,y),content[y:,x:].copy())
+
+
+def _entry_upload(pixels,width,height,bounds,*,compact=False):
     left,top,right,bottom=project(width,height)
     h,w=pixels.shape[:2]
     if (w,h)==(right-left,bottom-top):
@@ -535,6 +568,10 @@ def _entry_upload(pixels,width,height,bounds):
             raise ValueError('推荐光层未落入游戏窗口')
     content=pixels[y0-top:y1-top,x0-left:x1-left]
     size=x1-x0,y1-y0
+    if compact:
+        packed=_compact_entry(content,size)
+        if packed is not None:
+            return packed,x0,y0
     if not content.size:
         # A legitimate clip can leave only the fully transparent margin.
         content=np.zeros((1,1,4),np.uint8)
@@ -647,7 +684,7 @@ def render(width, height, signal, index, *, protect, bounds=None, extend=False, 
         # and free this temporary before projecting the full-size entry plate.
         cv2.convertScaleAbs(rim,dst=rim,alpha=a)
         cv2.max(part,rim,dst=part)
-        del rim
+        del rim,part
         if blend is not None and shared and not blending(signal,index+1):
             # The next sample is a small independent rim. Keep the last
             # mixed projection in its spent source and release its canvas.
@@ -660,5 +697,9 @@ def render(width, height, signal, index, *, protect, bounds=None, extend=False, 
             return workspace.project(pixels,width,height,bounds)
         if workspace is not None:
             workspace.canvas = None
-        return _entry_upload(projection,width,height,bounds)
+        # Drop the decoder plate before packing. Do not copy shared samples,
+        # slow the first presentation, or change the low-resolution path.
+        del pixels
+        pack=not shared and extend and index>ENTRY_START[signal] and width*height>400000
+        return _entry_upload(projection,width,height,bounds,compact=pack)
     return _upload(*_project_image(pixels,width,height),bounds)

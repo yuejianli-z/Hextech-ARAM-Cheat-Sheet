@@ -18,7 +18,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from data_snapshot import (CACHE, DATA, FILES, build_patch, observed_card_identity, read, regional_window_status,
+from data_snapshot import (CACHE, DATA, FILES, build_patch, observed_card_identity, read, read_pointer, regional_window_status,
                            stamp, statistics_coverage, verified, older_snapshot)
 from data_integrity import check_held, check_resources, check_totals, load_source
 import playbook_equipment
@@ -576,7 +576,7 @@ def publish(latest, raw_bytes, cache=CACHE, baseline_dir=DATA, game_build=None, 
     folder.mkdir(parents=True, exist_ok=True)
     if (folder / 'descriptor.json').exists():
         try:
-            descriptor = read(folder / 'descriptor.json')
+            descriptor = read_pointer(folder / 'descriptor.json')
             saved_revision, _, _ = verified(descriptor, cache, baseline_dir)
             if saved_revision != revision:
                 raise ValueError('Mismatched cached publication path')
@@ -619,33 +619,69 @@ def _change_kind(current, incoming):
     return 'metadata' if all(left[k]['sha256'] == right[k]['sha256'] for k in NAMES) else 'revision'
 
 
-def activate(descriptor, cache=CACHE, baseline_dir=DATA, busy=game_busy, game_build=None, *, report=None):
+def _installed(cache, baseline_dir, *, embedded=None, fallback=False):
+    # A locked active publication permits a read-only fallback, never a downgrade.
+    for name in ('active.json', 'previous.json'):
+        try:
+            saved = read_pointer(cache / name)
+            revision, _, meta = verified(saved, cache, baseline_dir)
+            return revision, meta, saved, name
+        except (FileNotFoundError, ValueError, KeyError, TypeError, RecursionError):
+            pass
+        except OSError:
+            if not fallback:
+                raise
+    if embedded is None:
+        embedded = read(baseline_dir / 'winrate.json')['meta']
+    key = hashlib.sha256(json.dumps(embedded, sort_keys=True).encode()).hexdigest()
+    return key, embedded, None, 'embedded'
+
+
+def activate(descriptor, cache=CACHE, baseline_dir=DATA, busy=game_busy, game_build=None, *, report=None, staged=False):
     _, _, meta = verified(descriptor, cache, baseline_dir)
     if meta.get('dataChecks') != DATA_CHECKS:
         raise ValueError('Staged data needs revalidation before activation')
-    current = read(baseline_dir / 'winrate.json')['meta']
-    pointer = None
-    for name in ('active.json','previous.json'):
-        try:
-            saved = read(cache / name)
-            _, _, current = verified(saved, cache, baseline_dir)
-            pointer = saved;break
-        except (OSError, ValueError, KeyError, TypeError):pass
+    revision, current, pointer, _ = _installed(cache, baseline_dir)
     if older_snapshot(meta['patch'], meta['snapshotAt'], meta.get('sourceSeq', 0), current):
+        if staged:
+            return 'superseded'
         raise ValueError('Refusing an older snapshot')
     if (current.get('reviewedPlaybooksSha256') and not meta.get('reviewedPlaybooksSha256')
             and current.get('knowledgeBaseRevision') == meta.get('knowledgeBaseRevision')):
         raise ValueError('Same publication is missing its reviewed playbooks')
     if pointer and descriptor['revision'] == pointer['revision']:
         return 'current'
+    if staged:
+        # Same-batch revisions are unordered. Only an explicitly staged change
+        # from this exact base can replace it without checking the feed again.
+        descriptor = descriptor.copy()
+        origin = descriptor.pop('preparedAgainst', None)
+        if (meta['patch'] == current['patch'] and meta.get('sourceSeq') == current.get('sourceSeq')
+                and stamp(meta['snapshotAt']) == stamp(current['snapshotAt']) and origin != revision):
+            return 'superseded'
     if busy():
-        atomic(cache / 'pending.json', descriptor)
+        atomic(cache / 'pending.json', dict(descriptor, preparedAgainst=revision))
         return 'pending-idle'
     change = _change_kind(current, meta)
+    previous = cache / 'previous.json'
     if pointer:
-        atomic(cache / 'previous.json', pointer)
+        try:
+            saved_previous = previous.read_bytes()
+        except FileNotFoundError:
+            saved_previous = None
+        atomic(previous, pointer)
     # One commit point publishes both tables. Never modify the active version files.
-    atomic(cache / 'active.json', descriptor)
+    try:
+        atomic(cache / 'active.json', descriptor)
+    except OSError:
+        # An open reader may permit verification but deny replacement on Windows.
+        # Restore the previous pointer while update.lock still excludes other writers.
+        if pointer:
+            if saved_previous is None:
+                previous.unlink(missing_ok=True)
+            else:
+                atomic_bytes(previous, saved_previous)
+        raise
     if report is not None:
         report['change'] = change
     with contextlib.suppress(OSError):
@@ -745,16 +781,25 @@ def _write_history(cache, status, record):
         atomic(path, {'rows': rows[:50]})
 
 
-def save_status(state,cache,baseline_dir,game_build, *, record=False):
-    meta=read(baseline_dir/'winrate.json')['meta']
-    for name in ('active.json','previous.json'):
-        try:
-            _,_,meta=verified(read(cache/name),cache,baseline_dir)
-            break
-        except (OSError,ValueError,KeyError,TypeError):pass
+def save_status(state,cache,baseline_dir,game_build, *, record=False, expected_revision=None):
+    revision, meta, _, source = _installed(cache, baseline_dir, fallback=True)
+    if state.get('state') in ('current', 'updated'):
+        # Check the actual readback before writing either success or history.
+        # Legacy checks lack a revision. Never migrate those from a fallback.
+        if expected_revision is None:
+            previous = state.get('installed')
+            matches = (isinstance(previous, dict) and
+                       all(previous.get(k) == meta.get(k) for k in ('patch','sourceSeq','snapshotAt')) and
+                       (previous.get('revision') == revision or
+                        ('revision' not in previous and source == 'active.json')))
+        else:
+            matches = expected_revision == revision
+        if not matches:
+            state.update(state='kept-previous', nextCheck=0, error='Installed snapshot differs from checked revision')
     if state.get('state') != 'updated':
         state.pop('change', None)
     state['installed']={k:meta.get(k) for k in ('patch','sourceSeq','snapshotAt','window','balanceScope')}
+    state['installed']['revision'] = revision
     coverage=statistics_coverage(meta,game_build)
     state['statisticsCoverage']=coverage
     event=regional_window_status(meta,baseline_dir)
@@ -814,23 +859,43 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
     else:
         state.pop('channel', None)
     activated = False
+    expected_revision = None
     if not prepare_only and (cache / 'pending.json').exists():
         try:
-            result = activate(read(cache / 'pending.json'), cache, baseline_dir, busy, game_build, report=state)
-            state.update(state=result, error=None)
-            if result in ('updated', 'current'):
-                # A prior run may have stopped between committing active.json
-                # and removing the pending pointer.
+            pending = read_pointer(cache / 'pending.json')
+            result = activate(pending, cache, baseline_dir, busy, game_build, report=state, staged=True)
+            if result in ('current', 'superseded'):
+                # Leftovers are not new activations. A delete-denying reader
+                # must not block the next due feed check or create extra events.
                 with contextlib.suppress(OSError):
                     (cache / 'pending.json').unlink()
+                if state.get('state') == 'pending-idle':
+                    state['nextCheck'] = 0
+            elif result == 'updated':
+                state.update(state=result, error=None)
                 activated = True
+                expected_revision = pending['revision']
+                if build_changed:
+                    state['nextCheck'] = 0
+                else:
+                    state.setdefault('nextCheck', 0)
                 _retire_idle(cache, busy)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            else:
+                state.update(state=result, error=None)
+        except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
             with contextlib.suppress(OSError):
                 (cache / 'pending.json').unlink(missing_ok=True)
             state['nextCheck'] = 0
-    if not force and not build_changed and time.time() < state.get('nextCheck', 0):
-        return save_status(state,cache,baseline_dir,game_build,record=activated)
+        except OSError as error:
+            # Keep a staged publication on sharing violations and failed commits.
+            # The next idle attempt can activate it even without the feed.
+            state.update(state='kept-previous', checkedAt=datetime.now(timezone.utc).isoformat(),
+                         nextCheck=time.time() + RETRY, error=str(error)[:300])
+            return save_status(state,cache,baseline_dir,game_build,record=True)
+    # A completed local activation stands on its own. A due network check runs
+    # on the next poll, and cannot relabel this commit as "kept previous".
+    if not force and (activated or (not build_changed and time.time() < state.get('nextCheck', 0))):
+        return save_status(state,cache,baseline_dir,game_build,record=activated,expected_revision=expected_revision)
     try:
         read_feed = download is None
         if read_feed:
@@ -853,12 +918,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
         state['upstream'] = {k:latest.get(k) for k in ('patch','seq','snapshot_at')}
         baseline = {'meta': read(baseline_dir / 'winrate.json')['meta']}
         manifest_valid(latest, baseline, game_build)
-        current = baseline['meta']
-        for name in ('active.json','previous.json'):
-            try:
-                _, _, current = verified(read(cache / name), cache, baseline_dir)
-                break
-            except (OSError, ValueError, KeyError, TypeError):pass
+        expected_revision, current, _, _ = _installed(cache, baseline_dir, embedded=baseline['meta'])
         if older_snapshot(latest['patch'], latest['snapshot_at'], latest['seq'], current):
             raise ValueError('Upstream snapshot is older; keeping installed data')
         if current.get('resourcesSha256') and not resource_info:
@@ -892,6 +952,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
             if info:
                 raw[reviewed_playbooks.FILE] = download(release_path + reviewed_playbooks.FILE, info)
             descriptor = publish(latest, raw, cache, baseline_dir, game_build, _consume=True)
+            expected_revision = descriptor['revision']
             result = activate(descriptor, cache, baseline_dir, (lambda: True) if prepare_only else busy, game_build, report=state)
         if result in ('updated', 'current') and not prepare_only:
             _retire_idle(cache, busy)
@@ -902,7 +963,7 @@ def run(cache=CACHE, baseline_dir=DATA, download=None, busy=game_busy, force=Fal
     except Exception as error:
         state.update(state='kept-previous', checkedAt=datetime.now(timezone.utc).isoformat(),
                      nextCheck=time.time() + RETRY, error=str(error)[:300])
-    return save_status(state,cache,baseline_dir,game_build,record=True)
+    return save_status(state,cache,baseline_dir,game_build,record=True,expected_revision=expected_revision)
 
 
 def main():

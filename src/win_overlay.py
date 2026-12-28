@@ -140,6 +140,10 @@ _sig(g32.CreateDIBSection, wt.HBITMAP, wt.HDC, ctypes.POINTER(BITMAPINFO), ctype
 _sig(g32.SelectObject, wt.HGDIOBJ, wt.HDC, wt.HGDIOBJ)
 _sig(g32.DeleteObject, wt.BOOL, wt.HGDIOBJ)
 _sig(g32.DeleteDC, wt.BOOL, wt.HDC)
+_sig(u32.GetWindowDC, wt.HDC, wt.HWND)
+_sig(g32.BitBlt, wt.BOOL, wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+     wt.HDC, ctypes.c_int, ctypes.c_int, wt.DWORD)
+_sig(g32.GdiFlush, wt.BOOL)
 
 _ENUM = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 _sig(u32.EnumWindows, wt.BOOL, _ENUM, wt.LPARAM)
@@ -769,6 +773,64 @@ def find_game():
 _glow_uploads = threading.local()
 
 
+class CardLayoutCapture:
+    """Read one layout snapshot without duplicating the GDI bitmap into a bytearray.
+
+    Only for the synchronous, full-layout paths in overlay. Keep the MSS path
+    for any unsupported capture or GDI failure. Each call owns its own bitmap:
+    a later grab cannot invalidate a previous NumPy, PIL or memoryview reader.
+    """
+    def __init__(self, fallback):
+        self.fallback = fallback
+
+    def grab(self, box):
+        try:
+            return self._read(box)
+        except (OSError, ValueError, MemoryError, OverflowError):
+            return self.fallback.grab(box)
+
+    @staticmethod
+    def _read(box):
+        from types import SimpleNamespace
+        from weakref import finalize
+        w, h = box['width'], box['height']
+        if w <= 0 or h <= 0 or w*h > 8192*8192:
+            raise ValueError('Invalid card capture size')
+        surface = SimpleNamespace(_memdc=None, _hbmp=None)
+        src = u32.GetWindowDC(None)
+        if not src:
+            raise OSError('GetWindowDC failed')
+        try:
+            # Same top-down 32-bit DIB, capture flags and native coordinates
+            # as the MSS Windows backend. No screen read after this call.
+            surface._memdc = g32.CreateCompatibleDC(src)
+            if not surface._memdc:
+                raise OSError('CreateCompatibleDC failed')
+            Panel._ensure_bitmap(surface, w, h)
+            try:
+                if not surface._bits.value:
+                    raise OSError('Missing bitmap storage')
+                if not g32.BitBlt(surface._memdc, 0, 0, w, h, src,
+                                  box['left'], box['top'], 0x00CC0020 | 0x40000000):
+                    raise OSError('BitBlt failed')
+                if not g32.GdiFlush():
+                    raise OSError('GdiFlush failed')
+            finally:
+                g32.SelectObject(surface._memdc, surface._stock_bitmap)
+            pixels = (ctypes.c_ubyte * (w*h*4)).from_address(surface._bits.value)
+            # Retain ownership on the actual buffer exporter, not this shot.
+            # np.frombuffer() keeps it alive even after the shot disappears.
+            finalize(pixels, g32.DeleteObject, surface._hbmp)
+            surface._hbmp = None
+            return SimpleNamespace(raw=memoryview(pixels).cast('B').toreadonly(), size=(w,h))
+        finally:
+            if surface._memdc:
+                g32.DeleteDC(surface._memdc)
+            if surface._hbmp:
+                g32.DeleteObject(surface._hbmp)
+            u32.ReleaseDC(None, src)
+
+
 class _GlowSurface:
     """A full-frame scratch DIB, never a retained window image or a decoder destination."""
     def __init__(self, pool, size):
@@ -1136,7 +1198,10 @@ class Panel:
 
     def _log(self, msg):
         line = time.strftime('%F %T') + ' ' + msg
-        print(line, flush=True)
+        try:
+            print(line, flush=True)
+        except (OSError, ValueError):
+            pass
         if self.log_path:
             try:
                 with open(self.log_path, 'a', encoding='utf-8') as f:
@@ -1191,6 +1256,13 @@ class Panel:
                 with metrics.span('pixels_premultiply'):write_layer(dest._bits,img,decorative)
             else:write_layer(dest._bits,img,decorative)
             self._commit_bitmap(w, h)
+            # UpdateLayeredWindow has copied the complete image. Static card
+            # surfaces are never patched in place (unlike playbook lights).
+            # Keep the DC for the next upload, not its full-size source DIB.
+            if (dest is self and not decorative and
+                    getattr(self, 'view_kind', None) in ('inline', 'choice-ranks') and
+                    w*h >= 131072):
+                self._free_bitmap()
         finally:
             if dest is not self:
                 dest.writing = False
@@ -1405,8 +1477,12 @@ class Panel:
 
     def _check_visible(self, now):
         """盖在游戏上时每秒看一眼: 面板真的画出来了吗。连续两次看不到就停用, 不反复弹。"""
-        # Draft bench readings are transparent lettering over the native portraits.
-        # They deliberately have no solid panel background to sample.
+        # Team ranks are sparse lettering over the five animated client portraits.
+        # Sampling this rectangle would score the portraits and restart every overlay.
+        # Keep owner, focus, bounds and z-order checks in tick for all layouts.
+        if (getattr(self, 'view_kind', None) == 'draft'
+                and getattr(self, 'draft_rail_slot', None) == 'ranks'):
+            return
         if (getattr(self, 'view_kind', None) in ('status', 'draft-bench', 'draft-right','inline','choice-ranks','loading-reading') or not self.over_game
                 or self.disabled or now < self.last_check or not HEAVY_WORK.allow()):
             return
@@ -1433,7 +1509,9 @@ class Panel:
             self._logged_at = self.shown_at
             self._log(f'面板显示自检，底色匹配率 {ratio:.2f}')
         if self.watch.feed(ratio) == 'lost':
-            self._log(f'面板画面上看不到 (底色占比 {ratio:.2f}), 停用叠加层')
+            view = getattr(self, 'view_kind', None)
+            slot = getattr(self, 'draft_rail_slot', None) if view == 'draft' else None
+            self._log(f'面板画面上看不到 (底色占比 {ratio:.2f}), 停用叠加层 视图={view} 布局={slot}')
             self.hide()
             self.disabled = True
 

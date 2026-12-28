@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock
 
 from overlay_policy import DisplayPolicy
+from overlay import MatchAssets
 
 
 class OverlayModeGate(unittest.TestCase):
@@ -33,6 +34,7 @@ class OverlayModeGate(unittest.TestCase):
         self.sh = Mock(panel=None, draft_choice=None, mode=None)
         self.sh.choice_glow.detection_pause_at = None
         self.env = dict(policy=self.p, sh=self.sh, last_state=None, state_visit=0,
+                        match_assets=MatchAssets(self.p.state),
                         next_settings_check=1000, **{name:Mock() for name in (
                             "guide", "status_badge", "time", "log", "previous_page", "next_page",
                             "game_window", "DraftWindow", "ScoreboardProbe", "pump", "_manual_hold",
@@ -116,3 +118,47 @@ class OverlayModeGate(unittest.TestCase):
         self.assertTrue(self.step(self.state(), advice=[reply]))
         self.assertIsNone(self.p.pick)
         self.assertIsNone(self.p.choose(100))
+
+    def test_release_once_on_confirmed_lobby_even_if_end_arrives_first(self):
+        self.step(self.state(), observations=[{"event":"game_end"}])
+        self.sh.release_match_assets.assert_not_called()
+        end = self.state("offline", lobbyConfirmed=True)
+        self.step(end, end)
+        self.step(end)
+        self.sh.release_match_assets.assert_called_once_with()
+        self.step(self.state("death"))
+        self.step(end)
+        self.assertEqual(self.sh.release_match_assets.call_count, 2)
+
+    def test_gap_or_reconnecting_is_not_an_end(self):
+        self.step(self.state())
+        self.step(self.state("death"))
+        self.step(self.state("waiting"))
+        self.step(self.state("loading"))
+        self.step(self.state("offline"))
+        self.step(self.state("offline", lobbyConfirmed=True, wall=80))
+        self.step(self.state("offline", lobbyConfirmed=True, wall=105))
+        self.step(self.state("offline", lobbyConfirmed=1))
+        self.step(self.state())
+        self.sh.release_match_assets.assert_not_called()
+
+    def test_new_draft_after_lost_lobby_but_not_first_draft(self):
+        self.step(self.state("champ_select"))
+        self.step(self.state("offline", lobbyConfirmed=True))
+        self.sh.release_match_assets.assert_not_called()
+        self.step(self.state())
+        self.step(now=115)
+        self.sh.release_match_assets.assert_not_called()
+        self.step(self.state("champ_select",wall=116),now=116)
+        self.step(self.state("champ_select",wall=117),now=117)
+        self.sh.release_match_assets.assert_called_once_with()
+
+    def test_midgame_attach_waits_for_hidden_panel(self):
+        assets = MatchAssets(self.state())
+        self.sh.mode = 'pick'
+        end = self.state("offline", lobbyConfirmed=True)
+        assets.observe(end, 100, self.sh)
+        self.sh.release_match_assets.assert_not_called()
+        self.sh.mode = None
+        assets.observe(end, 100, self.sh)
+        self.sh.release_match_assets.assert_called_once_with()

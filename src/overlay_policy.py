@@ -443,7 +443,11 @@ class DisplayPolicy:
         # hand while its other titles still agree. Bound the grace from the
         # first missing observation, even when no more detector events arrive.
         partial = same_hand and sum(bool(slot) for slot in slots) == len(slots)-1
-        blank = same_hand and not any(slots)
+        # A pressure suspension is explicit, unlike an intermittent OCR
+        # miss. Mask slots at once, retaining statistics only for a later
+        # fresh, matching offer and position in this same game.
+        suspended = event.get('sourceUnavailable') and event.get('sourceUnavailableReason') == 'low-commit'
+        blank = same_hand and not any(slots) and not suspended
         if blank and self.choice_blank_at is None:
             self.choice_blank_at = stamp
         elif not blank:

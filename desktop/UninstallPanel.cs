@@ -16,6 +16,7 @@ internal sealed class UninstallPanel : StackPanel {
     internal readonly Button Cancel = new Button { Content="取消", Visibility=Visibility.Collapsed };
     internal readonly TextBlock Notice;
     readonly TextBlock choice;
+    readonly System.Diagnostics.Stopwatch confirmation=new System.Diagnostics.Stopwatch();
     bool armed;
     internal Func<bool,Task> Execute;
     internal bool Working { get; private set; }
@@ -34,11 +35,11 @@ internal sealed class UninstallPanel : StackPanel {
         Children.Add(heading);
         Children.Add(Label("SettingsCopy","卸载时助手会自动退出。英雄联盟、WeGame 和系统中文识别组件不受影响。",8));
         Children.Add(new Border {Height=1,Background=Solid("#1AF0E6D2"),Margin=new Thickness(0,24,0,0)});
-        Children.Add(Label("SettingsValue","移除所有已安装版本和启动联动",20));
-        Children.Add(Label("SettingsCopy","移除已核验的各版程序、启动任务、快捷方式、缓存和日志。桌面及下载文件夹中的原版安装包也会清理，仅检查这两个文件夹的第一层。",6));
+        Children.Add(Label("SettingsValue","移除已核验的助手版本并解除联动",20));
+        Children.Add(Label("SettingsCopy","清理已核验的启动任务、快捷方式、缓存和日志。桌面及下载目录只检查第一层，能核验的原版安装包也会移除。",6));
         var row=new DockPanel{ Margin=new Thickness(0,24,0,0),LastChildFill=true };
         Keep.SetResourceReference(StyleProperty,"LeaguePreferenceCheck");
-        Keep.ToolTip="下次使用时可以继续使用原有设置和自建套路";
+        Keep.ToolTip="保留个人设置和自建套路，其他目录中的资料不会清理";
         AutomationProperties.SetName(Keep,"保留个人设置和自建套路");
         DockPanel.SetDock(Keep,Dock.Right);row.Children.Add(Keep);
         var explanation=new StackPanel();
@@ -59,14 +60,22 @@ internal sealed class UninstallPanel : StackPanel {
         Notice=Label("SettingsCopy","",7);Notice.Margin=new Thickness(0,6,16,0);
         buttons.Children.Add(Notice);Children.Add(buttons);
         Cancel.Click+=delegate { Reset(); Remove.Focus(); };
+        Remove.PreviewMouseLeftButtonDown+=delegate(object sender,System.Windows.Input.MouseButtonEventArgs e) {
+            if (armed && e.ClickCount>1) e.Handled=true;
+        };
         Remove.Click+=async delegate {
             if(Working)return;
             if(!armed) {
+                confirmation.Restart();
                 armed=true;Cancel.Visibility=Visibility.Visible;
                 Remove.Content="确认卸载";
                 Notice.Foreground=Solid("#D9B77B");
-                Notice.Text=Keep.IsChecked==true?"卸载所有版本并保留个人设置和自建套路？":"确认卸载所有版本并清除个人数据？";
+                Notice.Text=Keep.IsChecked==true?"卸载助手并保留个人设置和自建套路？":"确认卸载并清除默认目录中的个人设置和自建套路？";
                 Cancel.Focus();
+                return;
+            }
+            if (confirmation.ElapsedMilliseconds<=System.Windows.Forms.SystemInformation.DoubleClickTime) {
+                confirmation.Restart();
                 return;
             }
             if(Execute==null){Reset();Notice.Text="预览模式不会卸载程序。";return;}
@@ -90,7 +99,7 @@ internal sealed class UninstallPanel : StackPanel {
         if(Working)return;
         armed=false;Remove.Content="一键卸载";Cancel.Visibility=Visibility.Collapsed;
         bool save=Keep.IsChecked==true;
-        choice.Text=save?"重新安装后可继续使用。":"默认完整卸载，个人设置和自建套路会一并删除，无法恢复。";
+        choice.Text=save?"重新安装后可继续使用默认目录中的资料。":"默认目录中的个人设置和自建套路会一并删除，无法恢复。";
         choice.Foreground=Solid(save?"#A09B8C":"#E6B576");
         Notice.Foreground=Solid("#A09B8C");
         Notice.Text="当前版本  "+System.Windows.Forms.Application.ProductVersion;

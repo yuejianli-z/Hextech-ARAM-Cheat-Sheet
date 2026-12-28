@@ -27,30 +27,41 @@ internal static partial class LeagueAutoStart {
                 if (key==null || !Object.Equals(key.GetValue(VerifiedDesktop),label)) return;
             }
             string command="\""+Installed+"\" --uninstall";
+            string icon="\""+Installed+"\",0";
+            const string publisher="B 站 @百香里_";
             using(var old=Registry.CurrentUser.OpenSubKey(RemoveKey)) {
                 if (old!=null && (!OwnedRemoval(old) ||
                     (Object.Equals(old.GetValue("DisplayVersion"),label) &&
                      Object.Equals(old.GetValue("UninstallString"),command) &&
+                     Object.Equals(old.GetValue("Publisher"),publisher) &&
+                     Object.Equals(old.GetValue("DisplayIcon"),icon) &&
+                     Object.Equals(old.GetValue("NoModify"),1) &&
+                     Object.Equals(old.GetValue("NoRepair"),1) &&
                      Object.Equals(old.GetValue("InstallLocation"),AppDir)))) return;
             }
             using(var key=Registry.CurrentUser.CreateSubKey(RemoveKey)) {
                 if (key.ValueCount!=0 && !OwnedRemoval(key)) return;
                 key.SetValue("Owner",RemoveOwner);
                 key.SetValue("DisplayName",ShortcutName);
-                key.SetValue("DisplayVersion",label);
-                key.SetValue("Publisher","B 站 @百香里_");
+                key.SetValue("Publisher",publisher);
                 key.SetValue("InstallLocation",AppDir);
-                key.SetValue("DisplayIcon","\""+Installed+"\",0");
+                key.SetValue("DisplayIcon",icon);
                 key.SetValue("UninstallString",command);
                 key.SetValue("NoModify",1,RegistryValueKind.DWord);
                 key.SetValue("NoRepair",1,RegistryValueKind.DWord);
+                key.SetValue("DisplayVersion",label);
             }
         } catch(Exception error) { Program.Log("uninstall registration: "+error.Message); }
     }
 
-    static void CheckRemoval() {
+    static void CheckRemoval(bool? keepPersonal=null) {
         if (!IsManagedDesktop || NewerInstalled())
             throw new InvalidOperationException("请从开始菜单打开当前安装的海斗小抄再卸载。");
+        // A fallback or custom profile does not authorize clearing another
+        // profile. Check in both the requesting desktop and the removal worker.
+        if (keepPersonal==false && !SamePath(Program.Profile,
+                Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(AppDir)),"run")))
+            throw new InvalidOperationException("当前资料目录与默认目录不一致。请勾选「保留个人设置和自建套路」后重试。");
         using(var key=Registry.CurrentUser.OpenSubKey(PreferenceKey)) {
             if (key==null || !Object.Equals(key.GetValue(VerifiedDesktop),Path.GetFileName(AppDir)))
                 throw new InvalidOperationException("程序版本已变化，请重新打开助手。");
@@ -151,7 +162,7 @@ internal static partial class LeagueAutoStart {
     // the UI. This private child additionally requires a direct, authenticated
     // pipe from this exact installed process, never a command-line file path.
     internal static void BeginUninstall(bool keepPersonal) {
-        CheckRemoval();
+        CheckRemoval(keepPersonal);
         if (UpgradeHandoff.InProgress) throw new InvalidOperationException("正在更新，请稍后再卸载。");
         using (var worker=Process.Start(QuietWorker(Installed,UninstallWorkerArg))) {
             using(var input=worker.StandardInput) {
@@ -184,7 +195,7 @@ internal static partial class LeagueAutoStart {
                     if (!Enter(guard,10000)) throw new IOException("启动设置正在更新。");
                     try {
                         if (MutexExists(DesktopMutex)) throw new IOException("另一个助手仍在运行。");
-                        CheckRemoval();
+                        CheckRemoval(choice=="KEEP");
                         string digest=ManagedRetirement.VerifyUninstall();
                         using(var cleanup=StartFinalizer(digest))
                         using(var input=cleanup.StandardInput) {
@@ -194,7 +205,7 @@ internal static partial class LeagueAutoStart {
                             bool remaining=ManagedRetirement.RemoveVerified(choice=="KEEP");
                             if(RemoveShortcuts()) remaining=true;
                             RemovePreferences(choice=="KEEP",keepDisabled);
-                            input.WriteLine(remaining?"PARTIAL":"DONE");
+                            input.WriteLine(remaining?"PARTIAL":(choice=="KEEP"?"KEPT":"DONE"));
                             input.Flush();
                         }
                     } finally { guard.ReleaseMutex(); }
@@ -216,7 +227,7 @@ internal static partial class LeagueAutoStart {
     // interpolated into the command and no script files are written to disk.
     // Validate the live process, derive its fixed install path independently,
     // then verify it again after exit. Directory.Delete is nonrecursive.
-    const string FinishCommand=@"-NoLogo -NoProfile -NonInteractive -Command ""
+    const string FinishCommand=@"-NoLogo -NoProfile -NonInteractive -STA -Command ""
 $ErrorActionPreference='Stop'
 $proc=[Diagnostics.Process]::GetProcessById([int]$env:HAIDOU_WORKER_PID)
 $target=$proc.MainModule.FileName
@@ -235,9 +246,97 @@ function Check-AssistantPath {
 }
 Check-AssistantPath
 Add-Type -AssemblyName System.Windows.Forms
+# This last process outlives the removed executable. Never wait for a
+# confirmation click or create files under the user's removed profile.
+function New-RemovalNotice([string]$heading,[string]$detail,[bool]$warning){
+  $area=[Windows.SystemParameters]::WorkArea
+  $win=New-Object Windows.Window
+  $win.Title=$heading
+  $win.WindowStyle='None'
+  $win.ResizeMode='NoResize'
+  $win.ShowInTaskbar=$false
+  $win.ShowActivated=$false
+  $win.Topmost=$true
+  $win.WindowStartupLocation='Manual'
+  $win.Background='#020C15'
+  $win.Width=[Math]::Min(414.0,$area.Width-24)
+  $win.SizeToContent='Height'
+  $win.FontFamily='Microsoft YaHei UI'
+  $frame=New-Object Windows.Controls.Border
+  $frame.Background=$win.Background
+  $frame.BorderBrush='#AB8F56'
+  $frame.BorderThickness='1'
+  $frame.Padding='18,16,14,16'
+  $dock=New-Object Windows.Controls.DockPanel
+  $mark=New-Object Windows.Controls.TextBlock
+  $mark.Text=if($warning){'!'}else{[char]0x2713}
+  $mark.FontFamily='Segoe UI Symbol'
+  $mark.FontSize=25
+  $mark.Foreground='#EACC87'
+  $mark.HorizontalAlignment='Center'
+  $mark.VerticalAlignment='Center'
+  $ring=New-Object Windows.Controls.Border
+  $ring.Width=42
+  $ring.Height=42
+  $ring.BorderThickness='1'
+  $ring.BorderBrush='#A8894F'
+  $ring.CornerRadius='21'
+  $ring.Margin='0,0,16,0'
+  $ring.VerticalAlignment='Center'
+  $ring.Child=$mark
+  [void]$dock.Children.Add($ring)
+  $close=New-Object Windows.Controls.TextBlock
+  $close.Text=[char]0xd7
+  $close.FontSize=18
+  $close.Foreground='#CDC2A9'
+  $close.Margin='12,-5,0,0'
+  $close.VerticalAlignment='Top'
+  [Windows.Controls.DockPanel]::SetDock($close,'Right')
+  [void]$dock.Children.Add($close)
+  $copy=New-Object Windows.Controls.StackPanel
+  $title=New-Object Windows.Controls.TextBlock
+  $title.Text=$heading
+  $title.FontSize=16
+  $title.FontWeight='Bold'
+  $title.Foreground='#F0E6D2'
+  $title.TextWrapping='Wrap'
+  [void]$copy.Children.Add($title)
+  $body=New-Object Windows.Controls.TextBlock
+  $body.Margin='0,7,0,0'
+  $body.Text=$detail
+  $body.FontSize=14
+  $body.LineHeight=21
+  $body.Foreground='#CDC2A9'
+  $body.TextWrapping='Wrap'
+  [void]$copy.Children.Add($body)
+  [void]$dock.Children.Add($copy)
+  $frame.Child=$dock
+  $win.Content=$frame
+  $frame.Measure([Windows.Size]::new($win.Width,[double]::PositiveInfinity))
+  $win.Left=$area.Right-$win.Width-12
+  $win.Top=[Math]::Max($area.Top,$area.Bottom-$frame.DesiredSize.Height-12)
+  return $win
+}
+function Show-RemovalNotice([string]$heading,[string]$detail,[bool]$warning){
+  try{
+    Add-Type -AssemblyName PresentationFramework
+    $win=New-RemovalNotice $heading $detail $warning
+    $loop=New-Object Windows.Threading.DispatcherFrame
+    $timer=New-Object Windows.Threading.DispatcherTimer
+    $timer.Interval=[TimeSpan]::FromSeconds($(if($warning){15}else{5}))
+    $timer.Add_Tick({$timer.Stop();$loop.Continue=$false;$win.Close()})
+    $win.Add_MouseLeftButtonDown({$win.Close()})
+    $win.Add_Closed({$timer.Stop();$loop.Continue=$false})
+    $win.Show()
+    $timer.Start()
+    [Windows.Threading.Dispatcher]::PushFrame($loop)
+  }catch{
+    if($warning){[void][Windows.Forms.MessageBox]::Show($detail,$heading)}
+  }
+}
 [Console]::WriteLine('READY')
 $state=[Console]::ReadLine()
-if($state -ne 'DONE' -and $state -ne 'PARTIAL'){exit 2}
+if($state -ne 'DONE' -and $state -ne 'KEPT' -and $state -ne 'PARTIAL'){exit 2}
 try{
   if(-not $proc.WaitForExit(20000)){throw 'busy'}
   Check-AssistantPath
@@ -252,13 +351,14 @@ try{
   }
   $gate.Dispose()
   if($state -eq 'PARTIAL'){
-    [void][Windows.Forms.MessageBox]::Show('部分文件无法核验或仍在使用，已保留。请检查助手目录、桌面和下载文件夹。','海斗小抄')
+    Show-RemovalNotice ('海斗小抄 '+$version+' · 主程序已移除') '部分内容未能清理或核验。请检查助手安装和资料目录、快捷方式、桌面及下载目录。' $true
   }else{
-    [void][Windows.Forms.MessageBox]::Show('海斗小抄已卸载。','海斗小抄')
+    $detail=if($state -eq 'KEPT'){'已解除启动联动，个人设置和自建套路已保留。'}else{'已解除启动联动，并清除默认目录中的个人设置和自建套路。'}
+    Show-RemovalNotice ('海斗小抄 '+$version+' 已卸载') $detail $false
   }
 }catch{
   $gate.Dispose()
-  [void][Windows.Forms.MessageBox]::Show(('最后的程序文件未能移除。请退出助手后检查以下位置。'+[Environment]::NewLine+$target),'海斗小抄')
+  Show-RemovalNotice ('海斗小抄 '+$version+' · 卸载未完成') ('请退出助手后检查以下文件。'+[Environment]::NewLine+$target) $true
   exit 2
 }""";
     static Process StartFinalizer(string digest) {
@@ -325,13 +425,23 @@ internal static partial class ManagedRetirement {
     const string IdPattern="[0-9a-f]{64}";
     const string PersonalPattern=@"run/(personal-playbooks\.json\.bak|(settings\.json|personal-playbooks\.json|card-layout(-v2)?\.txt)(\.[0-9a-f]{32}\.tmp)?)";
     const string PerformancePattern=@"performance/((latest|error)\.json(\.tmp)?|(samples|stages)(\.[1-3])?\.jsonl)";
-    const string RuntimePattern=@"run/out/(desktop-check-[0-9a-f]{32}\.json|overlay-mode\.txt|(检测|面板|推荐|状态)-err\.log|(assistant|desktop|overlay|state-overlay)\.log|assistant-health\.json(\.tmp)?|assistant\.pid(\.guard|\.tmp|\.stale-[0-9]+-[0-9]+)?|(advice|states|slot-log|performance-(advisor|detection|overlay|state)(\.previous)?)\.jsonl|(scan-)?miss-[0-9]+\.(json|png))";
-    const string StatsPattern=@"run/data-updates(-v2)?/((active|history|previous|status)\.json|update\.lock|versions/"+IdPattern+@"/((descriptor|hero-overview|source-manifest|source-meta|winrate)\.json|assets/(aug|champ|item)/[0-9]+\.png))";
+    const string RuntimePattern=@"run/out/(desktop-check-[0-9a-f]{32}\.(json|tmp)|overlay-mode\.txt|(检测|面板|推荐|状态)-err\.log|(assistant|desktop(\.previous)?|overlay|state-overlay)\.log|assistant-health\.json(\.alt)?(\.tmp)?|advisor-issue\.json(\.tmp)?|assistant\.pid(\.guard|\.tmp|\.stale-[0-9]+-[0-9]+)?|(advice|states|slot-log|performance-(advisor|detection|overlay|state)(\.previous)?)\.jsonl|(scan-)?miss-[0-9]+\.(json|png))";
+    const string VersionJson=@"(descriptor|hero-overview|source-manifest|source-meta|winrate)\.json";
+    const string StatsPattern=@"run/data-updates(-v2)?/((active|history|previous|status)\.json|update\.lock|versions/"+IdPattern+"/("+VersionJson+@"|assets/(aug|champ|item)/[0-9]+\.png))|run/data-updates-v2/pending\.json";
     const string LibraryFiles=@"(manifest\.json|report\.html|reviewed-playbooks\.json|upstream-latest\.json|patches/[0-9]+\.[0-9]+/normal/(bands/(casual|high|mid|top)/)?(augments|core_builds|equipment_heroes|equipment_recommendation_heroes|hero_augment_items|hero_augments|hero_item_holdings|hero_item_recommendations|hero_items_raw|hero_items|hero_spells|heroes|item_metadata|meta)\.json)";
     const string LibraryPattern=@"player-library/(current\.json|"+IdPattern+@"/(latest\.json|public-index\.json|releases/"+IdPattern+"/"+LibraryFiles+"))";
     static readonly Regex PersonalFiles=new Regex(@"\A"+PersonalPattern+@"\z",RegexOptions.CultureInvariant);
     static readonly Regex GeneratedFiles=new Regex(@"\A("+RuntimePattern+"|"+StatsPattern+"|"+LibraryPattern+"|"+PerformancePattern+@")\z",RegexOptions.CultureInvariant);
     static readonly Regex GeneratedDirs=new Regex(@"\A(run(/(out|data-updates(-v2)?(/versions(/"+IdPattern+@"(/assets(/(aug|champ|item))?)?)?)?))?|performance|player-library(/"+IdPattern+@"(/releases(/"+IdPattern+@"(/patches(/[0-9]+\.[0-9]+(/normal(/bands(/(casual|high|mid|top))?)?)?)?)?)?)?)?)\z",RegexOptions.CultureInvariant);
+
+    // data_update.atomic_bytes writes only v2 targets with a decimal process ID suffix.
+    static readonly Regex StatsParts=new Regex(@"\Arun/data-updates-v2/((active|history|pending|previous|status)\.json|versions/"+IdPattern+"/("+VersionJson+@"|assets/(aug|champ|item)/[1-9][0-9]{0,8}\.png))\.(?<pid>[1-9][0-9]{0,9})\.part\z",RegexOptions.CultureInvariant);
+    static bool IsStatsPart(string name) {
+        if(!name.EndsWith(".part",StringComparison.Ordinal)) return false;
+        var match=StatsParts.Match(name);
+        uint pid;
+        return match.Success && UInt32.TryParse(match.Groups["pid"].Value,out pid);
+    }
 
     static void RemoveData(string root,string relative,bool keep,ref bool remaining) {
         string folder=root+@"\"+relative.Replace('/','\\');
@@ -342,12 +452,12 @@ internal static partial class ManagedRetirement {
                 try {
                     if(GeneratedDirs.IsMatch(name)) {
                         RemoveData(root,name,keep,ref remaining);
-                    } else if(name=="run/out/STOP") {
+                    } else if(name=="run/out/STOP" || name=="run/settings.json.write.lock" || name=="run/personal-playbooks.json.write.lock") {
                         using(var marker=new Plan()) {
                             marker.FileEntry(item,0,Digest(new byte[0]));
                             marker.Commit();
                         }
-                    } else if(GeneratedFiles.IsMatch(name) || (!keep && PersonalFiles.IsMatch(name))) {
+                    } else if(GeneratedFiles.IsMatch(name) || IsStatsPart(name) || (!keep && PersonalFiles.IsMatch(name))) {
                         using(var h=Lock(item,false,true)) {
                             int yes=1;
                             Ordinary(h,false);

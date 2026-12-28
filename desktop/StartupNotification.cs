@@ -12,6 +12,7 @@ internal sealed class StartupNotification : Form {
     static StartupNotification current;
     internal static bool IsShowing { get { return current != null; } }
     readonly Action openRelease;
+    readonly bool installation;
     readonly Timer timer = new Timer { Interval = DisplayMs };
     readonly string heading;
     string message;
@@ -30,9 +31,15 @@ internal sealed class StartupNotification : Form {
     internal StartupNotification(bool ending, bool automatic, string logo, Rectangle area, float dpi)
         : this(ending, automatic, logo, area, dpi, null, null) { }
     internal StartupNotification(bool ending, bool automatic, string logo, Rectangle area, float dpi,
-                                 Version available, Action visit, string checkFailure = null) {
+                                 Version available, Action visit, string checkFailure = null,
+                                 string installedVersion = null, string installedDetail = null) {
         openRelease = visit;
-        if (checkFailure != null) {
+        installation = installedVersion != null;
+        if (installation) {
+            heading = AppName + " " + installedVersion;
+            message = installedDetail;
+            timer.Interval = 5200;
+        } else if (checkFailure != null) {
             heading = AppName + " · 检查更新失败";
             message = checkFailure;
             timer.Interval = ReleaseDisplayMs;
@@ -93,10 +100,10 @@ internal sealed class StartupNotification : Form {
             g.DrawImage(icon, Px(16), Px(22), Px(52), Px(52));
         }
         var style = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
-        if (openRelease != null)
+        if (openRelease != null || installation)
             TextRenderer.DrawText(g, "×", titleFont, CloseArea, Color.FromArgb(205,194,169),
                 style | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine);
-        TextRenderer.DrawText(g, heading, titleFont, new Rectangle(x, Px(17), Width-x-Px(openRelease == null ? 10 : 34), Px(26)),
+        TextRenderer.DrawText(g, heading, titleFont, new Rectangle(x, Px(17), Width-x-Px(openRelease == null && !installation ? 10 : 34), Px(26)),
             Color.FromArgb(240,230,210), style | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
         TextRenderer.DrawText(g, message, bodyFont, new Rectangle(x, Px(49), Width-x-Px(10), Px(43)),
             openRelease == null ? Color.FromArgb(205, 194, 169) : Color.FromArgb(234, 204, 135), style | TextFormatFlags.WordBreak);
@@ -132,13 +139,26 @@ internal sealed class StartupNotification : Form {
     internal static void HideRelease() {
         if (current != null && current.openRelease != null) current.Close();
     }
-    static void ShowNotice(Form host, bool ending, bool automatic, Version available, Action visit, string checkFailure = null) {
+    internal static void NotifyInstalled(Form host, string version, string detail, bool updateOnly) {
+        if (current!=null && !current.IsDisposed && current.installation) {
+            // Keep a single notice. Do not extend its lifetime on background cleanup.
+            current.message=detail;
+            current.AccessibleDescription=detail;
+            current.Invalidate();
+            Program.Log("notification updated: "+current.heading+" | "+detail);
+            return;
+        }
+        if (updateOnly || (current!=null && current.openRelease!=null)) return;
+        ShowNotice(host, false, false, null, null, null, version, detail);
+    }
+    static void ShowNotice(Form host, bool ending, bool automatic, Version available, Action visit, string checkFailure = null,
+                           string installedVersion = null, string installedDetail = null) {
         try {
             if (current != null) current.Close();
             var area = Screen.FromHandle(host.Handle).WorkingArea;
             using (var g = host.CreateGraphics()) {
                 current = new StartupNotification(ending, automatic,
-                    Path.Combine(Program.Bundle, @"resources\desktop\notification-logo.png"), area, g.DpiX, available, visit, checkFailure);
+                    Path.Combine(Program.Bundle, @"resources\desktop\notification-logo.png"), area, g.DpiX, available, visit, checkFailure, installedVersion, installedDetail);
             }
             current.Show();
         } catch (Exception ex) { Program.Log("notification: " + ex.Message); }

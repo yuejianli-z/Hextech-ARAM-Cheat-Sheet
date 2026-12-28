@@ -788,6 +788,16 @@ class LayoutRetry:
         self.advance = 0.
     def due(self,signature,now):
         return signature==self.signature and self.at is not None and now>=self.at
+    def advance_on_clear(self, signature, now):
+        # Only the pending 400 ms slot may move. If the full test still fails,
+        # record() repays the saved time on the next interval.
+        if (self.signature != signature or self.attempt != 3 or not self.missing_count
+                or self.advance or self.at is None or self.at <= now + .04):
+            return False
+        self.advance = self.at - now
+        self.at = now
+        return True
+
     def record(self,signature,placed,now,*,footer=False,started=None,missing_count=None):
         if signature != self.signature:
             self.attempt, self.at, self.started = 0, None, None
@@ -1019,6 +1029,14 @@ def detail_lane(size,frames,read_line):
     # reroll buttons and the central choice button. A taller detail can cover
     # that gap too, so wait for the tooltip to clear.
     return 'blocked' if any(covered(round(height*f)) for f in (.733,.745,.757)) else 'below'
+
+
+def shared_footer_witness(layout):
+    # This line is always read first by detail_lane. Do not add a capture.
+    samples = layout.get('_footerWitnesses')
+    if samples:
+        shared = _detail_y(layout['frames'])
+        return next((sample for sample in samples if sample[1] == shared), None)
 
 
 def next_footer_witness(layout):

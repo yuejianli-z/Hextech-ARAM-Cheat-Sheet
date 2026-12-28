@@ -114,6 +114,7 @@ class ChoiceObservation:
         self.changed_slot = None
         self.same_frame_recheck = None
         self.last_change_at = None
+        self.rechecked_at = self.followup_gap = None
         self.known = []
         self.missing_since = []
 
@@ -139,6 +140,7 @@ class ChoiceObservation:
             self.changed_slot = None
             self.same_frame_recheck = None
             self.last_change_at = None
+            self.rechecked_at = self.followup_gap = None
             self.known = list(names)
             self.missing_since = [None]*len(names)
         else:
@@ -159,6 +161,7 @@ class ChoiceObservation:
                     extra = self.confirm_change and not self.confirm_initial
                     self.confirm_initial = self.confirm_change = False
                     if extra and now-self.sent_at < 1.:
+                        self.rechecked_at = now
                         return self._event(now, 'OPEN', names, kind)
             else:
                 # The glyph check may revoke a title just before OCR verifies
@@ -171,6 +174,17 @@ class ChoiceObservation:
                     self.same_frame_recheck = now, self.last
                 self.confirm_change = (resume == (now, names) and
                                        now-self.last_change_at < ChoiceOfferVisit.SINGLE_REROLL_SECONDS)
+            # The last isolated reroll already had two full reads. A *new*
+            # gap on another slot can start the same one-shot path without
+            # waiting for the rolling-refresh debounce. Never infer a card
+            # from elapsed time, an obscured neighbour or a same-frame gap.
+            gap, self.followup_gap = self.followup_gap, None
+            if (self.rechecked_at is not None and now > self.rechecked_at
+                    and self.sent_at != float('-inf') and names.count(None) == 1
+                    and names[self.changed_slot] is not None
+                    and all(a is None or a == b for a,b in zip(names, self.last))):
+                self.followup_gap = now
+            self.rechecked_at = None
             changed = []
             for i, name in enumerate(names):
                 if name is None:
@@ -190,7 +204,8 @@ class ChoiceObservation:
                     and self.last.count(None) == 1
                     and all(a is None or a == b for a, b in zip(self.last, names))
                     and (self.last_change_at is None
-                         or now-self.last_change_at >= ChoiceOfferVisit.STABLE_SECONDS))
+                         or now-self.last_change_at >= ChoiceOfferVisit.STABLE_SECONDS
+                         or (gap is not None and self.sent_at == gap < now)))
                 if self.confirm_change:
                     self.changed_slot = self.last.index(None)
                 self.last_change_at = now

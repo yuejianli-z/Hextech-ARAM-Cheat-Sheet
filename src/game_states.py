@@ -41,24 +41,37 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 try:
     with open(os.path.join(_HERE, '..', 'data', 'champion-names.json'), encoding='utf-8') as _f:
         CHAMPS = json.load(_f)          # 英文名 -> {zh, id}
+    if not isinstance(CHAMPS, dict) or any(
+            not isinstance(row, dict) or type(row.get('id')) is not int or not 0 < row['id'] < 2**31
+            or not isinstance(row.get('zh'), str) or not row['zh'] for row in CHAMPS.values()):
+        raise ValueError('Invalid champion index')
     ZH2ID = {v['zh']: v for v in CHAMPS.values()}
-except OSError:
+except (OSError, ValueError, RecursionError):
     CHAMPS = {}
     ZH2ID = {}      # 中文名 -> {zh, id}，客户端本地化 championName 用
 
 _bundled_champs = CHAMPS
 _champ_revision = None
+_champ_retry_at = 0.
 
 
 def _refresh_champions():
     import data_snapshot
-    global CHAMPS, ZH2ID, _champ_revision
+    global CHAMPS, ZH2ID, _champ_revision, _champ_retry_at
+    if _champ_retry_at and time.monotonic() < _champ_retry_at:
+        return
     try:
-        revision = data_snapshot.revision()
+        revision, heroes = data_snapshot.worker_catalog('heroes', _champ_revision)
+        _champ_retry_at = 0.
         if revision == _champ_revision:
             return
-        heroes = data_snapshot.resources().get('heroes', {})
+        heroes = heroes or {}
     except FileNotFoundError:
+        return
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        # A locked or incomplete snapshot must not take the state loop down.
+        # Keep the last complete index. Bound retries across the loading roster.
+        _champ_retry_at = time.monotonic() + 2.
         return
     if heroes or _champ_revision is not None:
         updated = dict(_bundled_champs)
@@ -166,7 +179,9 @@ def _lcu_json(stage, req, timeout):
     try:
         with (metrics.span('lcu_http_' + stage) if metrics is not None else nullcontext()):
             value = _read_local_json(req, timeout)
-    except (OSError, http.client.HTTPException) as error:
+    except (OSError, http.client.HTTPException, ValueError, RecursionError) as error:
+        # A malformed JSON body also consumed an HTTP attempt. Only optional
+        # routes slow down on repeated decode failures.
         if pause is None:
             pause = pauses[key] = _ReadPause()
         pause.failed(error, optional=key in ('choices','flow'))
@@ -563,11 +578,13 @@ def _parse_draft(s,initial_choices=None):
     team, me = [], None
     for m in s.get('myTeam') or []:
         cid = m.get('championId')
-        try:
-            cid = int(cid) if cid else None
-        except (TypeError, ValueError, OverflowError):
+        # Preserve decimal IDs from earlier logs. int(True) and truncating
+        # fractions can silently turn malformed sessions into other heroes.
+        if isinstance(cid, str) and len(cid) <= 10 and cid.isascii() and cid.isdigit():
+            cid = int(cid)
+        if type(cid) is not int or not 0 < cid < 2**31:
             cid = None
-        item = {'cellId': m.get('cellId'), 'championId': cid if cid and cid > 0 else None,
+        item = {'cellId': m.get('cellId'), 'championId': cid,
                 'isSelf': has_local_cell and type(m.get('cellId')) is int and m['cellId'] == cell}
         if item['isSelf']:
             if me is not None:
@@ -590,7 +607,8 @@ def _parse_draft(s,initial_choices=None):
         result['opponentsVisible'] = True
     if s.get('allowSubsetChampionPicks') is True:
         own_actions=[a for group in s.get('actions',[]) for a in group
-                     if has_local_cell and a.get('actorCellId')==cell and a.get('type')=='pick']
+                     if has_local_cell and type(a.get('actorCellId')) is int
+                     and a['actorCellId']==cell and a.get('type')=='pick']
         pending=not any(a.get('completed') is True for a in own_actions)
         result['initialSelectionPending']=pending
         result['initialChoices']=validate_initial_choices(initial_choices) if pending else []
@@ -990,7 +1008,8 @@ CHAMP_SELECT = 'champ_select'   # 选人阶段：只报本人，不报队友
 # 走代理时 2999 与 LCU 都会假失败（表现为「一直 offline」）。
 _LOCAL_HOSTS = {'127.0.0.1', 'localhost'}
 # 只给本机 Riot 自签证书用：不校验证书，但 URL 由 _local() 卡死在本机回环。
-_CTX = ssl.create_default_context()
+# 此上下文从不使用系统 CA。仅这里免去加载根证书，其他 HTTPS 请求各自正常验证。
+_CTX = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 _CTX.check_hostname = False
 _CTX.verify_mode = ssl.CERT_NONE
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1381,6 +1400,7 @@ class StateMachine:
         self.draft = None                # 本局已确认的 draft（只限同一局；离开即清）
         self.loading_roster = None
         self._loading_column_conflicts = set()
+        self._last_clock = None
 
     def feed(self, s):
         """s = sample_of(...) 的结果或 None。返回事件列表 [(kind, payload)]。"""
@@ -1410,9 +1430,23 @@ class StateMachine:
                 events.append(('state', {'state': OFFLINE, 't': None}))
             return events
 
+        clock = s.get('t')
+        # Match Publisher.update's rollback boundary if the reader slept
+        # through the lobby. An explicit draft/loading transition takes priority.
+        if (self.state in (IN_GAME, DEATH) and self._last_clock is not None
+                and isinstance(clock, (int, float)) and clock < self._last_clock - 8):
+            self.state, self._dead_hits = OFFLINE, 0
+            self.draft = self.loading_roster = None
+            self._loading_column_conflicts.clear()
+        self._last_clock = clock if isinstance(clock, (int, float)) else None
+        # A final swap may happen after the last selection read. The live
+        # player owns the identity, including while the roster is incomplete.
+        if self.draft and s.get('heroId') and self.draft.get('selfChampionId') != s['heroId']:
+            self.draft = self.loading_roster = None
+            self._loading_column_conflicts.clear()
+
         # The live API can answer while the loading screen still owns the game:
         # observed gameTime stayed at 0.0278 for ten seconds. Readable != started.
-        clock=s.get('t')
         if (not s.get('isDead') and isinstance(clock,(int,float)) and 0<=clock<1
                 and self.state in (OFFLINE,CHAMP_SELECT,LOADING,WAITING)):
             payload={'state':WAITING,'t':clock,'hero':s.get('hero'),'heroId':s.get('heroId'),
@@ -1521,6 +1555,10 @@ def champ_select_payload(now=None):
     elif phase is None:
         _poll_draft_log()
         _pt_cache['log_phase'] = _client_log.phase
+        # A confirmed return through the log closes the pick just like a
+        # direct phase read. A later launch may already return session 404.
+        if _client_log.phase in _DRAFT_CLEAR:
+            _forget_draft(_client_log.phase)
         if _client_log.phase in ('ReadyCheck', 'ChampSelect') and _client_log.phase != previous_log:
             _pt_cache['retry_on_draft'] = True
         if _client_log.phase != 'ChampSelect':
@@ -1996,6 +2034,7 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
             emit(cs)
             loading_kiwi = False
             sm.state = cs['state']
+            sm._dead_hits = 0
             sm.known_hero = (cs.get('heroId'), cs.get('hero'))
             sm.draft = cs.get('draft')
             sm.loading_roster, next_roster_poll = None, 0.0

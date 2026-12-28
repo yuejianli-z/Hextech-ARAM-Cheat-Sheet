@@ -180,14 +180,15 @@ def _restore_detail(crop):
 
 
 def _read_card_title(image, frame, names, compact=False):
-    from ocr_cards import ocr_lines
-
     x,y,w,h = frame
     title = image.crop((x+round(.06*w),y+round(.765*h),
                         x+round(.94*w),y+round(.9*h))).convert('L')
     _, peak = title.getextrema()
     if peak < 110:
         return None
+    # A dark transition cannot be read. Keep the OCR stack cold until
+    # at least one candidate is bright enough for the existing fallback.
+    from ocr_cards import ocr_lines
     matched = set()
     for ratio in (.71,.85):
         threshold = round(peak*ratio)

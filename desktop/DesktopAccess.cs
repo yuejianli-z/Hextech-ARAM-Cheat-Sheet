@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -11,11 +11,16 @@ using System.Threading;
 internal static class DesktopAccess {
     internal const string Confirmed = "--authorized-desktop";
     internal enum Consent { None, Cancelled, Failed }
+    internal static bool TrayHint { get; private set; }
+    internal static int FailureCode { get; private set; }
     internal static Consent Outcome { get; private set; }
     [DllImport("advapi32.dll",SetLastError=true)]
     static extern bool GetTokenInformation(IntPtr token,int kind,out int value,int size,out int used);
     internal static bool IsAdministrator(WindowsIdentity me) {
         return new WindowsPrincipal(me).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+    internal static bool Elevated() {
+        using (var identity=WindowsIdentity.GetCurrent()) return IsAdministrator(identity);
     }
     internal static bool Accept(string[] args) {
         if (args.Length!=1 && (args.Length!=3 || args[1]!=LeagueAutoStart.ClientArgument)) return false;
@@ -33,7 +38,13 @@ internal static class DesktopAccess {
             WorkingDirectory=Path.GetDirectoryName(installed),UseShellExecute=true,Verb="runas"
         };
     }
+    internal static bool CanEnter() {
+        if (Elevated()) return true;
+        Program.Log("desktop access denied: no elevated token, no recommendation workers started");
+        return false;
+    }
     internal static bool Request(LeagueAutoStart.ClientLifetime client,string showName) {
+        TrayHint=false;
         if (Outcome!=Consent.None) return false;
         try {
             bool probe=!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("LOL_PROBE"));
@@ -44,10 +55,22 @@ internal static class DesktopAccess {
                 if (!ShouldRequest(LeagueAutoStart.IsManagedDesktop,probe,Program.RolledBack,high,read && used==4,kind))
                     return false;
             }
+            if (client!=null && showName!=null) {
+                try {
+                    using (EventWaitHandle.OpenExisting(showName+".linked."+client.Pid,
+                        System.Security.AccessControl.EventWaitHandleRights.Synchronize)) return true;
+                } catch (WaitHandleCannotBeOpenedException) {}
+                  catch (UnauthorizedAccessException) { return true; }
+            }
             if (client==null && showName!=null) {
                 try { using (var existing=EventWaitHandle.OpenExisting(showName)) if(existing.Set()) return true; }
                 catch (WaitHandleCannotBeOpenedException) {}
-                catch (UnauthorizedAccessException) { /* the target may have higher integrity */ }
+                catch (UnauthorizedAccessException) {
+                    // No need for another UAC prompt when the resident window owns the session.
+                    TrayHint=true;
+                    Program.Log("desktop already open: activate from the tray");
+                    return true;
+                }
             }
             bool first;
             using (var gate=new Mutex(false,@"Local\HaiDou.DesktopConsent.v1",out first)) {
@@ -64,6 +87,7 @@ internal static class DesktopAccess {
             }
         } catch (Exception e) {
             var win=e as Win32Exception;
+            FailureCode=win!=null ? win.NativeErrorCode : (e.HResult & 0xffff0000L)==0x80070000L ? e.HResult&65535 : 0;
             Outcome=win!=null && win.NativeErrorCode==1223 ? Consent.Cancelled : Consent.Failed;
             Program.Log("desktop consent: "+Outcome+" "+(win==null?e.GetType().Name:win.NativeErrorCode.ToString()));
             return false;

@@ -91,6 +91,8 @@ internal static class StandaloneBundle {
                     return final;
                 } catch (InvalidDataException) { throw; }
                   catch (Exception error) {
+                    // Switching directories cannot resolve a security decision or a pinned cache.
+                    if (IsBlocked(error) || IsLocked(error)) throw;
                     if (!(error is IOException) && !(error is UnauthorizedAccessException)) throw;
                     failures.Add(new IOException(parent, error));
                     string note = Describe(error);
@@ -111,9 +113,51 @@ internal static class StandaloneBundle {
             "）。请从项目发布页重新下载带版本号的 EXE，等下载完成后再打开。");
     }
 
+    internal static int FileCode(Exception ex) {
+        var native=ex as System.ComponentModel.Win32Exception;
+        if(native!=null)return native.NativeErrorCode;
+        return (ex.HResult & 0xffff0000L)==0x80070000L ? ex.HResult & 65535 : 0;
+    }
+    internal static bool IsBlocked(Exception error) {
+        for (var e=error; e!=null; e=e.InnerException) {
+            int code=FileCode(e);
+            if(code==225 || code==226)return true;
+        }
+        return false;
+    }
+    static bool IsLocked(Exception error) {
+        int code=FileCode(error);
+        return code==32 || code==33;
+    }
+    static T ReadWithRetry<T>(Func<T> read) {
+        for(int attempt=0;;attempt++) {
+            try { return read(); }
+            catch(IOException ex) {
+                if(attempt>=3 || !IsLocked(ex) || IsBlocked(ex))throw;
+                System.Threading.Thread.Sleep(60 << attempt);
+            }
+        }
+    }
+    static void CheckFileError(int code) {
+        if(code==225 || code==226 || code==32 || code==33)
+            throw new IOException(code>=225?"系统安全防护阻止了运行文件。":"运行文件正被占用。",unchecked((int)0x80070000)|code);
+    }
     static bool HasMarker(string folder, string id) {
         string marker = Path.Combine(folder, ".complete");
-        return File.Exists(marker) && File.ReadAllText(marker).Trim() == id;
+        try { return ReadWithRetry(delegate {
+            uint flags=GetFileAttributesW(marker);
+            if(flags==0xffffffff) {
+                int code=Marshal.GetLastWin32Error();
+                if (code==2 || code==3) return false;
+                throw new IOException("无法读取完成标记。",unchecked((int)0x80070000)|code);
+            }
+            if((flags & 0x410)!=0)return false;
+            using(var file=new FileStream(marker,FileMode.Open,FileAccess.Read,FileShare.Read))
+            using(var reader=new StreamReader(file,Encoding.UTF8,true))
+                return file.Length<=512 && reader.ReadToEnd().Trim()==id;
+        }); }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
     }
 
     // The installed manifest is part of the cache, not a source of expected hashes.
@@ -133,7 +177,7 @@ internal static class StandaloneBundle {
         return name.StartsWith("mvp/", StringComparison.Ordinal) &&
             (name.EndsWith(".py", StringComparison.Ordinal) || name.EndsWith(".js", StringComparison.Ordinal) ||
              name.EndsWith(".ps1", StringComparison.Ordinal) || name.EndsWith(".manifest", StringComparison.Ordinal) ||
-             name == "mvp/package.json");
+             name.EndsWith(".json", StringComparison.Ordinal));
     }
 
     static void ReadAppHashes(Assembly assembly, HashSet<string> names, FileChecks checks) {
@@ -193,6 +237,7 @@ internal static class StandaloneBundle {
     static extern uint GetFileAttributesW(string path);
     static bool RegularDirectory(string path) {
         uint flags=GetFileAttributesW(path);
+        if(flags==0xffffffff)CheckFileError(Marshal.GetLastWin32Error());
         return flags!=0xffffffff && (flags & 0x410)==0x10;
     }
     static string FileIssue(string folder, FileChecks checks) {
@@ -209,8 +254,17 @@ internal static class StandaloneBundle {
                     if (seen.Add(parent) && !RegularDirectory(parent)) return "找不到有效的资源目录，无法读取 "+item.Key;
                 }
                 uint attr=GetFileAttributesW(path);
+                if(attr==0xffffffff)CheckFileError(Marshal.GetLastWin32Error());
                 if (attr==0xffffffff || (attr & 0x410)!=0) return "找不到有效文件 "+item.Key;
-                using (var handle=CreateFileW(path,0x80000000,1,IntPtr.Zero,3,0x08200000,IntPtr.Zero)) {
+                using (var handle=ReadWithRetry(delegate {
+                    var h=CreateFileW(path,0x80000000,1,IntPtr.Zero,3,0x08200000,IntPtr.Zero);
+                    if(h.IsInvalid) {
+                        int code=Marshal.GetLastWin32Error();
+                        try { CheckFileError(code); }
+                        catch { h.Dispose(); throw; }
+                    }
+                    return h;
+                })) {
                     if (handle.IsInvalid) return "资源无法读取 "+item.Key;
                     using (var file=new FileStream(handle,FileAccess.Read,65536)) {
                         if (file.Length!=item.Value) return item.Key+" 大小异常";
@@ -263,6 +317,7 @@ internal static class StandaloneBundle {
         if (digest != id) throw BadPayload("内置资源 SHA-256 不匹配");
     }
 
+    const int DecoderTimeoutMs = 90000;
     static void Extract(Stream payload, string stage, string exe, string id) {
         string prefix = stage + Path.DirectorySeparatorChar;
         payload.Position = 0;
@@ -291,11 +346,21 @@ internal static class StandaloneBundle {
         // No third-party runtime or developer PATH is needed for the decoder.
         start.EnvironmentVariables["PATH"] = Path.Combine(root, "DLLs") + ";" + Environment.SystemDirectory;
         using (var worker = Process.Start(start)) {
-            string error = worker.StandardError.ReadToEnd();
-            worker.WaitForExit();
+            // Drain in bounded memory. A stuck decoder must not pin the launch indefinitely.
+            var drain=worker.StandardError.BaseStream.CopyToAsync(Stream.Null);
+            drain.ContinueWith(fault=>{ var observed=fault.Exception; },
+                System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted);
+            if(!worker.WaitForExit(DecoderTimeoutMs)) {
+                try { if(!worker.HasExited)worker.Kill(); }
+                catch(InvalidOperationException) {}
+                catch(System.ComponentModel.Win32Exception ex) { Program.Log("decoder stop: "+ex.NativeErrorCode); }
+                worker.WaitForExit(2000);
+                throw new TimeoutException("运行资源准备超时，请稍后重新打开。");
+            }
+            if(worker.ExitCode==225 || worker.ExitCode==226)CheckFileError(worker.ExitCode);
             if (worker.ExitCode == 112) throw new IOException("磁盘空间不足", unchecked((int)0x80070070));
             if (worker.ExitCode != 0) {
-                Program.Log("bundle extraction: " + error);
+                Program.Log("bundle extraction: exit " + worker.ExitCode);
                 throw new IOException("无法解压内置运行资源。");
             }
         }

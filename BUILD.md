@@ -1,6 +1,6 @@
 # 从源码构建 Windows 桌面版
 
-普通用户可以直接在 [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) 下载带版本号的程序，例如 `HextechAssistant-0.2.28.exe`。下面的步骤适合希望核对、修改或重新编译桌面版的开发者。
+普通用户可以直接在 [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) 下载带版本号的程序，例如 `HextechAssistant-0.2.38.exe`。下面的步骤适合希望核对、修改或重新编译桌面版的开发者。
 
 ## 构建范围
 
@@ -32,7 +32,7 @@ $digest = ($lines[0] -split '\s+')[0]
 python -B -X utf8 build_standalone.py --seed $seed.FullName --sha256 $digest --check
 ```
 
-结果写入 `build/HextechAssistant-0.2.28.exe`。输入包保持不变。校验或编译失败时不会替换上次成功的输出。默认版本号为 `0.2.28`，使用 `--version` 指定本地测试版本后，输出文件名也会随之变化。
+结果写入 `build/HextechAssistant-0.2.38.exe`。输入包保持不变。校验或编译失败时不会替换上次成功的输出。默认版本号为 `0.2.38`，使用 `--version` 指定自定义版本号后，输出文件名也会随之变化。
 
 `--check` 会在一次性工作目录调用新程序的解包逻辑，检查冷启动和缓存复用，逐项比对解包后的助手脚本，最后用包内 Python 执行离线回归测试。它不启动游戏或安装登录联动。依赖私人录像、截图和旧发布记录的测试在报告中标记为跳过。常规编译可以省略此选项。
 

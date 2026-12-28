@@ -26,7 +26,9 @@ class BannerStorage(unittest.TestCase):
                         self.assertIs(layers, banner._veil_layers(count, paint))
                         draw.assert_called_once_with(width, paint, banner.PICK_BODY)
                     self.assertEqual(banner._ground.cache_info().currsize, 0)
-                    border = layers[-1]
+                    border = banner._restore_border(layers[-1], expected.size)
+                    stored = sum(im.width*im.height for im in layers[-1])
+                    self.assertLess(stored, expected.width*expected.height/4)
                     self.assertEqual((border.mode, border.size), (expected.mode, expected.size))
                     self.assertTrue(border.tobytes() == expected.tobytes())
                     banner._veil_layers.cache_clear()

@@ -47,10 +47,9 @@ def refresh_catalog():
     """Keep OCR, the recognition gate and recommendation tiers on one batch."""
     global _revision, EXACT, NORMALIZED, NORM, KEYS
     try:
-        revision = data_snapshot.revision()
+        revision, cards = data_snapshot.worker_catalog('augments', _revision)
         if revision == _revision:
             return
-        cards = data_snapshot.resources().get('augments')
     except FileNotFoundError:
         revision, cards = 'offline', None
         if revision == _revision:

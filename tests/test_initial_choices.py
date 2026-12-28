@@ -14,6 +14,14 @@ import initial_draft_cards as cards
 
 
 class InitialChoices(unittest.TestCase):
+    def test_dark_portrait_fallback_does_not_load_the_ocr_modules(self):
+        # No text can pass the existing brightness gate. This also has
+        # to work when the packaged OCR components are not available.
+        with patch.dict('sys.modules', {'ocr_cards': None, 'ocr_runtime': None}):
+            for level in (0, 109):
+                image = Image.new('L', (224, 362), level)
+                self.assertIsNone(cards._read_card_title(image, (0, 0, 224, 362), {}))
+
     def test_title_result_rechecks_card_layout_and_discards_a_lost_capture(self):
         state = cards.InitialDraftCards()
         self.addCleanup(state.close)

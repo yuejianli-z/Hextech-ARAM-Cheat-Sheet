@@ -149,7 +149,9 @@ internal static partial class ManagedRetirement {
     }
     static bool RemoveInboxCopies(string folder,HashSet<string> hashes) {
         if (String.IsNullOrWhiteSpace(folder)) return false;
-        if (!Directory.Exists(folder)) return true;
+        // Exists can also return false when a folder is inaccessible. Only
+        // confirmed absence counts as done. Other errors reach the per-root catch.
+        if (!Directory.Exists(folder)) return !Present(folder);
         bool done=true;
         using(var plan=new Plan()) {
             plan.Pin(folder,false);

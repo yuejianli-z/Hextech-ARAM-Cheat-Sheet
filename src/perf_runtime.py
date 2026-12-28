@@ -36,9 +36,19 @@ class CommitBudget:
         self.next=0.;self.paused=False
         self.trim_idle=False
 
-    def allow(self):
+    def recover_scan(self, sleep=time.sleep):
+        # Recheck only the local commit counter while suspended. Keep the
+        # original half-second outer cadence under sustained pressure.
+        for _ in range(5):
+            sleep(.1)
+            # A full interval elapsed. Refresh even if clock rounding
+            # would otherwise return the cached decision for another tick.
+            if self.allow(refresh=True):
+                return
+
+    def allow(self, *, refresh=False):
         now=self.clock()
-        if now<self.next:return not self.paused
+        if not refresh and now<self.next:return not self.paused
         try:
             remaining=self.probe()
         except (MemoryError, OSError):

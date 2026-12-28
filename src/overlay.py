@@ -204,6 +204,14 @@ def _record_footer(retry, key, shower, dismissed, started):
                (not shower.inline_placed or (not lane and (i >= len(bands) or not bands[i])))]
     diagnostic = retry.record(key, placed or dismissed, time.monotonic(),
                               footer=probe, started=started, missing_count=len(missing))
+    layout.pop('_footerEarlyLine', None)
+    layout.pop('_footerCleared', None)
+    if (not dismissed and probe and diagnostic and diagnostic['attempt']==2
+            and diagnostic['nextMs']==400 and missing):
+        from choice_layout import shared_footer_witness
+        sample = shared_footer_witness(layout)
+        if sample:
+            layout['_footerEarlyLine'] = sample
     if dismissed or not layout.get('needsFooterProbe'):
         layout.pop('_footerRechecks', None)
     elif probe and diagnostic and diagnostic['nextMs'] is None and layout.get('_footerWitnesses'):
@@ -220,6 +228,9 @@ def _record_footer(retry, key, shower, dismissed, started):
 def _read_card_layout(capture, rect, count, heights, rows, style, measure_live, retry=None):
     """Use one partial read on verified geometry. Re-evaluate the whole scene on fallback."""
     import choice_layout
+    if type(capture) is mss.MSS:
+        from win_overlay import CardLayoutCapture
+        capture = CardLayoutCapture(capture)
     l, t, r, b = rect
     for partial in (True, False):
         with METRICS.span('card_sample_capture' if partial else 'card_frame_capture'):
@@ -657,6 +668,9 @@ class Shower:
                         self.inline_placed=bool(mini.show_image(image) and mini.visible)
                         if self.inline_placed:
                             text_at = time.time()
+                        # The window has its own copy. Drop the wide RGBA strip
+                        # before composing the separate row of rank glyphs.
+                        del image
                     elif mini:
                         mini.hide()
                     ranks = None if self.choice_detail_lane else choice_layout.render_ranks(layout, rows)
@@ -814,6 +828,12 @@ class Shower:
                 panel.close()
                 setattr(self, name, None)
         self.draft_right_key = self.draft_art = self.draft_painted = None
+        # The shared window survives. Its small client bitmap can otherwise
+        # stay allocated past loading, until the first in-game upload.
+        panel = getattr(self, 'panel', None)
+        if (getattr(panel, 'view_kind', None) == 'draft'
+                and not panel.desired and not panel.visible):
+            panel._free_bitmap()
         # Avoid importing client-only dependencies when attaching mid-match.
         for name, caches in (
             ('draft_attached', ('_strip', '_portrait_at')),
@@ -825,6 +845,53 @@ class Shower:
             if module is not None:
                 for key in caches:
                     getattr(module, key).cache_clear()
+
+    def release_match_assets(self):
+        """Once between games, after withdrawing the HUD. Never called by hide()."""
+        from perf_runtime import process_memory
+        start = time.monotonic()
+        before = process_memory().get('privateMiB')
+        self.cancel_exit_probe()
+        self._pending_choice_probe = None
+        self._card_button_down = False
+        self.measured_choice = self.guide_frames = self.guide_probe_key = None
+        self.choice_probe_at = self.guide_probe_at = 0
+        # No joins on the UI thread. Jobs only return probe results. They own
+        # their own captures, and a result from a retired pool cannot be polled.
+        for attr in ('_choice_probe_worker', '_exit_worker'):
+            pool = getattr(self, attr)
+            if pool is not None:
+                setattr(self, attr, None)
+                pool.shutdown(wait=False, cancel_futures=True)
+        # A banner can recreate the portrait strip even after the draft closed.
+        # Keep shared pick masks and the record platter to avoid re-rendering them on the first reroll.
+        # Keep font, data, layout and codec warmup, sound and live FX untouched.
+        dropped = []
+        for name, keys in (
+                ('tab_banner', ('_backdrop_mask', '_portrait_mask')),
+                ('draft_attached', ('_strip', '_portrait_at')),
+                ('panel_tactical', ('_icon', 'splash')),
+                ('panel_design', ('_augment_icon',)),
+                ('choice_hover', ('surface',)),
+                ('game_status_badge', ('_entry_image', '_status_row', 'hud_image')),
+                ('game_status_badge_engraved', ('render_engraved', 'engraved_signal_overlay')),
+                ('death_rune_leaders', ('_draw',))):
+            module = sys.modules.get(name)
+            if module is None:
+                continue
+            for key in keys:
+                cached = getattr(module, key, None)
+                if not hasattr(cached, 'cache_clear'):
+                    continue
+                count = cached.cache_info().currsize
+                if count:
+                    cached.cache_clear()
+                    dropped.append(f'{name}.{key}={count}')
+        after = process_memory().get('privateMiB')
+        duration = time.monotonic() - start
+        METRICS.record('match_assets_release', duration)
+        log(f'退局清理 面板私有提交MiB={before}->{after} 耗时ms={duration*1000:.2f} '
+            f'图像缓存项 {",".join(dropped) or "0"}')
 
     def refresh_initial_draft(self, owner, target, draft, now, focused):
         from initial_draft_cards import InitialDraftCards
@@ -973,6 +1040,8 @@ class Shower:
         if self.draft_auto_rows:
             self.draft_auto_rows.set(slot=='ranks' and not self.settings.draft_team_on_rows)
         self.draft_rail_slot=slot
+        # The primary HWND is shared by the solid rail and transparent team ranks.
+        p.draft_rail_slot=slot
         self.draft_rail_scale=scale
         # Hero order comes from the session, never from brightness or OCR.
         frames = self._bench_layout(target,focused,now)[:len(bench)] if bench else ()
@@ -1292,10 +1361,13 @@ class Shower:
                             self.choice_detail_lane = lane
                             self.choice_redraw = True
                         if (len(result) > 3 and result[3] and focused and not lane
-                                and not self.choice_redraw and layout.get('_footerRechecks')):
-                            layout['_footerRechecks'] -= 1
-                            self.choice_redraw = True
-                            METRICS.count('footer_clear_recheck')
+                                and not self.choice_redraw):
+                            if layout.pop('_footerEarlyLine', None):
+                                layout['_footerCleared'] = True
+                            elif layout.get('_footerRechecks'):
+                                layout['_footerRechecks'] -= 1
+                                self.choice_redraw = True
+                                METRICS.count('footer_clear_recheck')
                     elif self.choice_probe_misses >= PAGE_CLOSE_PROBES and not self.choice_suspended:
                         self.suspend_choice_panels()
                         log('连续确认原生选卡框消失，候选数据已隐藏')
@@ -1309,9 +1381,12 @@ class Shower:
         occlusions, tails = choice_visibility_occlusions()
         witness = None
         if (focused and inspect_lane and not self.choice_suspended and not self.choice_redraw
-                and not self.choice_detail_lane and layout.get('_footerRechecks')):
-            from choice_layout import next_footer_witness
-            witness = next_footer_witness(layout)
+                and not self.choice_detail_lane):
+            if layout.get('_footerRechecks'):
+                from choice_layout import next_footer_witness
+                witness = next_footer_witness(layout)
+            else:
+                witness = layout.get('_footerEarlyLine')
         future = self._choice_probe_worker.submit(probe_choice_visibility, target[1],
             tuple(layout['frames']), occlusions, inspect_lane, tails, witness)
         self._pending_choice_probe = (future, layout, visit, target, inspect_lane)
@@ -1570,6 +1645,24 @@ def _manual_input(guide, window, receiver, game, key_state, tab, entry, *, tab_s
     return bound, key_state, opened
 
 
+class MatchAssets:
+    """An expired heartbeat hides the HUD but does not imply a finished match."""
+    def __init__(self, state):
+        self.pending = state.get('state') in ('in_game', 'death')
+
+    def observe(self, event, now, sh):
+        if not self.pending or sh.mode is not None or not isinstance(event, dict):
+            return
+        stamp = event.get('wall')
+        if type(stamp) not in (float, int) or not now-DisplayPolicy.STATE_TTL <= stamp <= now+.001:
+            return
+        lobby = event.get('state') == 'offline' and event.get('lobbyConfirmed') is True
+        draft = event.get('state') == 'champ_select' and event.get('gameMode') == 'KIWI'
+        if lobby or draft:
+            self.pending = False
+            sh.release_match_assets()
+
+
 def _prepare_light_video(lights, policy, settings, target, focused, mode_allowed, level, now):
     """Do not touch a codec for the lobby, disabled FX, stale state or a hidden game."""
     if (not lights.decoder_requested and not level and focused and mode_allowed
@@ -1671,6 +1764,7 @@ def main():
     tab_visit = 0
     state_visit = 0
     _resume_overlay(policy, state_tail, detector_tail, advice_tail)
+    match_assets = MatchAssets(policy.state)
     last_state = policy.state.get('state')
     last_signature = None
     previously_focused = False
@@ -1683,9 +1777,24 @@ def main():
 
     def sync_observations():
         for observation in detector_tail.read():
-            if observation.get('event') == 'game_end' or observation.get('gameMode') not in (None, 'KIWI'):
+            if observation.get('gameMode') not in (None, 'KIWI'):
                 withdraw_mode(time.time())
                 return
+            if observation.get('event') == 'game_end':
+                if withdraw_mode(time.time(), ended_at=observation.get('t')):
+                    return
+                continue
+            if observation.get('event') != 'choice_observation':
+                continue
+            stamp = observation.get('t')
+            if type(stamp) not in (int, float) or not 0 <= stamp <= time.time() + .01:
+                continue
+            if observation.get('state') == 'OPEN':
+                slots = observation.get('visible_slots')
+                if (not isinstance(slots, list) or len(slots) not in (3, 4)
+                        or any(not isinstance(s, list) or len(s) > 1 or (s and not isinstance(s[0], str))
+                               for s in slots)):
+                    continue
             was_gap = policy.choice_detection_gap
             invalidated = policy.observe_choice(observation)
             recovered = (was_gap and not policy.choice_detection_gap and not invalidated
@@ -1716,11 +1825,23 @@ def main():
         sh.choice_glow.suspend_detection()
         return sh.choice_glow.detection_pause_at is not None
 
-    def withdraw_mode(now):
+    def withdraw_mode(now, *, ended_at=None):
         nonlocal last_signature, previously_focused, last_tab, page_context, last_state
         nonlocal scoreboard, draft_window, manual_rearm
         if not policy.state:
-            return
+            return False
+        # As on startup, a delayed end can retire an earlier hand but
+        # cannot revoke the newer state or consume a later queued offer.
+        if type(ended_at) in (int, float) and 0 < ended_at < policy.state_at:
+            if policy.window is not None and policy.window_at <= ended_at:
+                policy.clear_choice(ended_at)
+                sh.hide()
+                guide.hide()
+            return False
+        if type(ended_at) in (int, float) and 0 < ended_at < now:
+            # The next state can arrive one poll later. Keep its first
+            # capture eligible even when the end reached us late.
+            now = ended_at
         policy.clear_choice(now)
         policy.update_state({}, now)
         sh.hide()  # Includes the secondary draft and loading panels, glow and audio.
@@ -1744,20 +1865,32 @@ def main():
         scoreboard = ScoreboardProbe()
         last_signature = page_context = last_state = None
         previously_focused = last_tab = False
+        return True
 
     def sync_mode():
         nonlocal state_visit, last_state
         events = state_tail.read()
         now = time.time()
+        withdrawn = False
         if policy.state and not policy.confirmed_kiwi(policy.state, now):
-            withdraw_mode(now)
+            withdrawn = withdraw_mode(now)
         for event in events:
             if not policy.confirmed_kiwi(event, now):
-                withdraw_mode(now)
+                withdrawn = withdraw_mode(now) or withdrawn
+                match_assets.observe(event, now, sh)
                 continue
             if (policy.state.get('state') in ('in_game', 'death')
                     and event['state'] not in ('in_game', 'death')):
-                withdraw_mode(now)
+                withdrawn = withdraw_mode(now) or withdrawn
+            if event['state'] in ('in_game', 'death'):
+                if withdrawn and policy.native_tracking:
+                    # clear_choice used this poll's wall time. A new match
+                    # and its first capture may already be in the same batch.
+                    policy.window_at = event['wall']
+                    withdrawn = False
+                match_assets.pending = True
+            elif event['state'] == 'champ_select':
+                match_assets.observe(event, now, sh)
             previous_pending = bool((policy.state.get('draft') or {}).get('initialSelectionPending'))
             policy.update_state(event, event['wall'])
             if (not previous_pending and policy.state.get('state') == 'champ_select'
@@ -1800,21 +1933,25 @@ def main():
             for event in advice_tail.read():
                 if not live_match or not policy.state:
                     continue
-                if (event.get('event') not in ('game_end', 'headliner')
-                        and (not policy.native_tracking or (event.get('offerId') and not policy.matches_hand(event)))):
-                    # The advisor may finish between our detector and advice reads.
-                    # Never let a late reply create its own unobserved first hand.
-                    sync_observations()
-                    if not policy.state or not policy.native_tracking:
+                if event.get('event') == 'game_end':
+                    if withdraw_mode(now, ended_at=event.get('ts')):
+                        status_badge.ended_at = policy.state_at
+                    continue
+                if event.get('event') != 'headliner':
+                    captured = event.get('capturedAt')
+                    if type(captured) not in (int, float) or not 0 <= captured <= time.time() + .01:
                         continue
+                    if not policy.native_tracking or (event.get('offerId') and not policy.matches_hand(event)):
+                        # The advisor may finish between our detector and advice reads.
+                        # Never let a late reply create its own unobserved first hand.
+                        sync_observations()
+                        if not policy.state or not policy.native_tracking:
+                            continue
                 previous_pick = policy.pick
                 policy.advice(event, now)
                 if previous_pick is not None and policy.pick is None and sh.mode == 'pick':
                     sh.hide()
                     guide.hide()
-                if event.get('event') == 'game_end':
-                    status_badge.ended_at = now
-                    withdraw_mode(now)
             if not policy.state:
                 # Drain advisories while disabled. Neither an old card nor a
                 # foreground game window authorizes an overlay.
@@ -2094,6 +2231,11 @@ def main():
                          period_revision(resolve()[3].get('patch')), mode == 'pick' and settings.champion_portrait_on_cards)
             retry_key=(mode,hero_id,json.dumps((view_offer or {}).get('slots') or [],ensure_ascii=False),target[0],geometry,
                        policy.epoch, (view_offer or {}).get('offerId'), tuple(target[1]))
+            if (mode == 'pick' and sh.choice_probe and sh.choice_probe.pop('_footerCleared', False)
+                    and signature == last_signature and not sh.choice_detail_lane
+                    and not sh.choice_suspended and not sh.choice_redraw and not focus_returned
+                    and layout_retry.advance_on_clear(retry_key, time.monotonic())):
+                METRICS.count('footer_recheck_advanced')
             frame_retry_due = mode == 'pick' and layout_retry.due(retry_key, time.monotonic())
             if signature != last_signature or (mode == 'pick' and (sh.choice_redraw or frame_retry_due or focus_returned)):
                 if not HEAVY_WORK.allow():

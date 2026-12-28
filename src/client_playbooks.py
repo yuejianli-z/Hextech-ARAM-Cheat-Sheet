@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import data_snapshot
+from data_integrity import load_source
 from playbook_equipment import from_snapshot
 from route_progress import SWAPS, held_rate
 from runtime_paths import PROBE
@@ -151,7 +152,7 @@ class _PersonalStore:
                 info = self.path.stat()
                 stamp = (self.path, info.st_mtime_ns, info.st_size, info.st_ino)
                 if stamp != self.stamp or force:
-                    self.rows = _personal_rows(json.loads(self.path.read_text(encoding='utf-8-sig')))
+                    self.rows = _personal_rows(load_source(self.path.read_text(encoding='utf-8-sig')))
                     self.stamp = stamp
             except (OSError, ValueError, RecursionError):
                 # A removed, unreadable or incomplete profile may never show an old selection.

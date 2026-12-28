@@ -118,6 +118,19 @@ class InitialCardTiming(unittest.TestCase):
             self.assertEqual(cards._match_unreadable(image, self.frames, [0,1], {}), {})
             load.assert_not_called()
 
+    def test_confirmed_match_drops_only_hidden_draft_bitmap(self):
+        import overlay
+        state = object.__new__(overlay.Shower)
+        for view, active, visible in [('draft', True, False), ('draft', False, True),
+                                      ('inline', False, False), ('draft', False, False)]:
+            panel = state.panel = Mock(view_kind=view, desired=active, visible=visible)
+            state.release_draft_assets()
+            if view == 'draft' and not active and not visible:
+                panel._free_bitmap.assert_called_once()
+            else:
+                panel._free_bitmap.assert_not_called()
+            panel.close.assert_not_called()
+
     def test_match_releases_only_draft_assets_once(self):
         import overlay
         import draft_attached

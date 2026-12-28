@@ -76,18 +76,18 @@ def _feather(t):
     return 1 - v*v*(3 - 2*v)
 
 
-def _native_cutout(alpha, x, y):
+def _native_cutout(alpha, x, y, offset):
     """Knock out just the game's dial and lit bars, in the 2x paint buffer."""
     x0 = (3840 - _p(_W)) // 2
     cx, cy, radius = _DIAL
     # Only the centre of the cached backdrop intersects the game artwork.
-    disk = slice(int(cx-x0-radius-3), int(cx-x0+radius+4))
+    disk = slice(int(cx-x0-radius-3)-offset, int(cx-x0+radius+4)-offset)
     r = np.hypot(x[None, disk]*2 + x0 - cx, y*2 - cy)
     alpha[:, disk] *= 1 - _feather((r - radius)/2)
     # Each solid stem stays clear all the way to its foot. The glow weakens
     # above the measured tip, without making the space between stems transparent.
     for left, right, tip in _SPECTRUM:
-        strip = slice(left-x0-1, right-x0+1)
+        strip = slice(left-x0-1-offset, right-x0+1-offset)
         local = x[strip]*2 + x0 + .5
         edge = np.minimum(local-left, right-local)
         side = 1 - _feather((edge + .75)/1.5)
@@ -95,9 +95,10 @@ def _native_cutout(alpha, x, y):
         alpha[:, strip] *= 1 - side * light
 
 
-@lru_cache(maxsize=3)
-def _background(paint):
-    shade, base, outer, mid, inner = map(ImageColor.getrgb, _PAINT[paint])
+@lru_cache(maxsize=1)
+def _backdrop_mask():
+    # Only the dial and the bars vary vertically. All three paints share
+    # these exact alpha samples. Keep one row for the two flat wings.
     width = _p(_W)
     x = np.arange(width, dtype=np.float32) / 2
     y = np.arange(70, _H, .5, dtype=np.float32)[:, None]
@@ -122,26 +123,43 @@ def _background(paint):
     # continuous veil at the dial shoulders before cutting out the exact artwork.
     alpha += (veil[center] - alpha) * (1 - _feather((y-120)/16))
     del radius, row, title
-    middle = alpha
-    alpha = np.broadcast_to(veil, (len(y), width)).copy()
-    alpha[:, center] = middle
-    del middle
-    distance = np.abs(x-760)
-    # Continue the fill between the stems down to the scoreboard's native gold
-    # rule. Ease into that baseline outside the first stem on each side.
+    # The foot reaches 235 logical pixels either side of the middle.
+    half = _p(235)
+    left = width//2 - half
+    band = slice(left, left+2*half)
+    middle = np.broadcast_to(veil[band], (len(y), 2*half)).copy()
+    middle[:, center.start-left:center.stop-left] = alpha
+    del alpha
+    distance = np.abs(x[band]-760)
     foot = 222 + 13 * _feather((distance-170)/65)
-    # The lower feather cannot touch rows above the minimum foot.
     lower = np.searchsorted(y[:, 0], 221.5)
-    alpha[lower:] *= np.clip((foot-y[lower:])*2, 0, 1)
-    _native_cutout(alpha, x, y)
-    bg = np.empty((len(y), width, 4), dtype=np.uint8)
+    middle[lower:] *= np.clip((foot-y[lower:])*2, 0, 1)
+    _native_cutout(middle, x[band], y, left)
+    middle *= edge[band]
+    middle *= 255
+    row = Image.fromarray((veil*edge*255).astype('uint8')[None, :])
+    return row, Image.fromarray(middle.astype('uint8')), left
+
+
+def _background(paint):
+    shade, base, outer, mid, inner = map(ImageColor.getrgb, _PAINT[paint])
+    width = _p(_W)
+    x = np.arange(width, dtype=np.float32) / 2
+    y = np.arange(70, _H, .5, dtype=np.float32)[:, None]
+    distance = np.abs(x-760)
+    u = np.minimum(x, _W-x) / _W * 100
+    edge = _feather((np.abs(x-_W/2)-_WING_W/2)/_FADE)
+    # Expand the original row colours without filtering. The returned
+    # canvas is owned by this render, never the cached final Tab frame.
+    column = np.zeros((_p(_H), 1, 4), dtype=np.uint8)
     for i in range(3):
-        bg[:,:,i] = np.interp(y, [70,222], [shade[i],base[i]])
-    alpha *= edge
-    alpha *= 255
-    bg[:,:,3] = alpha
-    result = Image.new('RGBA', (width, _p(_H)))
-    result.paste(Image.fromarray(bg), (0, _p(70)))
+        column[_p(70):,:,i] = np.interp(y, [70,222], [shade[i],base[i]])
+    result = Image.fromarray(column).resize((width, _p(_H)), Image.Resampling.NEAREST)
+    row, center, left = _backdrop_mask()
+    mask = Image.new('L', result.size)
+    mask.paste(row.resize((width, _p(222-70)), Image.Resampling.NEAREST), (0, _p(70)))
+    mask.paste(center, (left, _p(70)))
+    result.putalpha(mask)
     colors = np.empty((width,4), dtype=np.uint8)
     for i in range(3):
         colors[:,i] = np.interp(u,[8,27,50],[outer[i],mid[i],inner[i]])
@@ -393,7 +411,7 @@ def _slots(values, *, runes=False):
 
 
 def _render(progress,r,paint,*,show_credit=False,credit_color=ui.CREDIT_NAME):
-    image=_background(paint).copy()
+    image=_background(paint)
     draw=ImageDraw.Draw(image)
     metal,inner=_PAINT[paint][-2:]
     core=_slots(r['runes'],runes=True)
@@ -450,28 +468,37 @@ def _render(progress,r,paint,*,show_credit=False,credit_color=ui.CREDIT_NAME):
 def render_tab_banner(progress,index,width,limit,columns,scale,paint='gold'):
     """Return a passive RGBA overlay and an empty game_playbook hit map."""
     from game_playbook import _Buttons
-    blank=Image.new('RGBA',(width,limit))
+    def empty():
+        return Image.new('RGBA',(width,limit))
     try:
         if not 0<=index<len(progress.routes):
-            return blank,_Buttons()
+            return empty(),_Buttons()
         route=progress.route(index)
         if not _valid(route):
-            return blank,_Buttons()
+            return empty(),_Buttons()
         image=_render(progress,route,paint if paint in _PAINT else 'gold',show_credit=True)
     except (ValueError,KeyError,TypeError,AttributeError):
-        return blank,_Buttons()
+        return empty(),_Buttons()
     z=min(width/_VISIBLE_W,limit/_H,scale)
     size=(min(width,round(_VISIBLE_W*z)),min(limit,round(_H*z)))
     # Skip only the transparent margins of the 2x canvas.
     inset=_W-_VISIBLE_W
     box=(inset,0,image.width-inset,image.height)
     visible=image.crop(box)
+    del image
     if visible.size != size:
         visible=visible.resize(size,Image.Resampling.LANCZOS)
     # Narrow clients limit the width first. Keep the disc at the native
     # HUD height so the portrait stays below the healing timers.
     top=round((limit-size[1])*_DIAL[1]/_p(_H))
-    blank.alpha_composite(visible,((width-size[0])//2,top))
+    # On a transparent destination the source wins even at alpha=1.
+    # Preserve zero RGB in all fully transparent pixels.
+    if size == (width,limit):
+        blank = visible
+        blank.paste((0,0,0,0), mask=visible.getchannel('A').point([255]+[0]*255))
+    else:
+        blank = empty()
+        blank.alpha_composite(visible,((width-size[0])//2,top))
     # The resampling halo around the raised portrait must not reach the timers.
     blank.paste((0,0,0,0), (round(width*.44),0,round(width*.56),round(45*z)))
     return blank,_Buttons()

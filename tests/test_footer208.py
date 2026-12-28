@@ -121,6 +121,67 @@ class Replay:
 
 
 class LateFooter(unittest.TestCase):
+    def test_early_clear_moves_only_the_scheduled_collision_test(self):
+        for n in (3,4):
+            with self.subTest(count=n), Replay(scene(n), n) as trial:
+                trial.cover([1])
+                trial.show()
+                for _ in range(2):
+                    trial.now = trial.retry.at
+                    trial.show(True)
+                before = trial.sh.choice_probe['bands']
+                self.assertFalse(before[1])
+                due = trial.retry.at
+                trial.cover([])
+                trial.captures.clear()
+                self.assertFalse(trial.tick())
+                self.assertFalse(any(w<=128 and h==1 for w,h in trial.captures))
+                self.assertTrue(trial.sh.choice_probe.pop('_footerCleared'))
+                self.assertFalse(trial.retry.advance_on_clear('different-hand',trial.now))
+                self.assertTrue(trial.retry.advance_on_clear('offline',trial.now))
+                self.assertLess(trial.retry.at,due)
+                self.assertFalse(trial.retry.advance_on_clear('offline',trial.now))
+                self.assertFalse(trial.sh.choice_probe['bands'][1])
+                trial.show(True)
+                self.assertTrue(all(trial.sh.choice_probe['bands']))
+                self.assertIsNone(trial.retry.at)
+
+    def test_early_clear_keeps_collision_guard_and_final_deadline(self):
+        with Replay(scene(3), 3) as trial:
+            trial.cover([0,1,2])
+            trial.show()
+            for _ in range(2):
+                trial.now=trial.retry.at
+                trial.show(True)
+            trial.cover([])
+            trial.tick()
+            self.assertTrue(trial.sh.choice_probe.pop('_footerCleared'))
+            self.assertTrue(trial.retry.advance_on_clear('offline',trial.now))
+            trial.cover([0,1,2])
+            trial.show(True)
+            self.assertFalse(any(trial.sh.choice_probe['bands'] or ()))
+            self.assertAlmostEqual(trial.retry.at, 1.5)
+            while trial.retry.at is not None:
+                trial.now=trial.retry.at
+                trial.show(True)
+            self.assertAlmostEqual(trial.now, 4.2)
+            self.assertEqual(trial.retry.attempt,6)
+            self.assertFalse(any(trial.sh.choice_probe['bands'] or ()))
+
+    def test_early_clear_ignores_obstructions_off_the_shared_line(self):
+        with Replay(scene(3),3) as trial:
+            trial.cover([1], 2)
+            trial.show()
+            for _ in range(2):
+                trial.now=trial.retry.at
+                trial.show(True)
+            self.assertNotIn('_footerEarlyLine',trial.sh.choice_probe)
+            trial.cover([])
+            trial.captures.clear()
+            trial.tick()
+            self.assertNotIn('_footerCleared',trial.sh.choice_probe)
+            self.assertFalse(any(w<=128 and h==1 for w,h in trial.captures))
+
     def test_late_clear_three_and_four(self):
         for count in (3,4):
             with self.subTest(count=count), Replay(scene(count), count) as trial:

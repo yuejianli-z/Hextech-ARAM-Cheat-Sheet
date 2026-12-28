@@ -64,7 +64,7 @@ class TitleScan(unittest.TestCase):
                 self.assertTrue(due(.37))  # a second change before verification
 
     def run_scan(self, *, change=.12, result=OLD, focus=True, occluded=False,
-                 ink=True, due=True, page_changed=False, retake_same=True, gap=True):
+                 ink=True, due=True, page_changed=False, retake_same=True, gap=True, all_changed=False):
         obs, schedule = ChoiceObservation(), NameSchedule()
         obs.emit(27.067, OLD)
         if gap:
@@ -104,7 +104,7 @@ class TitleScan(unittest.TestCase):
                    ordinary_ids=set(), st={'lv': 7, 'gt': 273}, sim=.99, choice_reason=None,
                    last_miss=27, stats={'ocr': 0}, slot_of=lambda x, *_: x+1, refresh_catalog=Mock())
         with patch('scan_flow._title_ink', side_effect=[None if not ink else 'A', 'B', 'C']*2), \
-             patch('scan_flow._title_difference', side_effect=lambda old, new: change if old == 'A' else 0):
+             patch('scan_flow._title_difference', side_effect=lambda old, new: change if all_changed or old == 'A' else 0):
             exec(SCAN, env)
         return events
 
@@ -119,6 +119,15 @@ class TitleScan(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.run_scan(gap=False, result=None)
         self.assertEqual(self.events, ['ocr', (None, None, None)])
+
+    def test_pending_hand_only_merges_exact_unobstructed_full_band_recheck(self):
+        same = dict(gap=False, change=.3, all_changed=True)
+        self.assertEqual(self.run_scan(**same), ['reroll', 'ocr', OLD])
+        empty = (None, None, None)
+        self.assertEqual(self.run_scan(**same, result=('D', 'B', 'C')),
+                         ['reroll', 'ocr', empty, ('D', 'B', 'C')])
+        self.assertNotIn(OLD, self.run_scan(**same, focus=False))
+        self.assertNotIn(OLD, self.run_scan(**same, ink=False, result=(None, 'B', 'C')))
 
     def test_ambiguous_change_retains_reroll_gap(self):
         self.assertEqual(self.run_scan(result=('D', 'B', 'C')),

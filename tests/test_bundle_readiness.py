@@ -85,7 +85,7 @@ class BundleReadiness(unittest.TestCase):
         if with_manifest:
             with zipfile.ZipFile(payload) as z:
                 checks = [hashlib.sha256(z.read(name)).hexdigest() + '  ' + name
-                          for name in z.namelist() if name.endswith(('.exe', '.js', '.py'))]
+                          for name in z.namelist() if name.endswith(('.exe', '.js', '.py', '.json'))]
             (self.root / 'checks.txt').write_text('\n'.join(checks) + '\n', encoding='ascii')
             resources.append('/resource:checks.txt,Rune.app.sha256')
         self.compile(self.exe, HARNESS, str(LAUNCHER), *resources,
@@ -123,7 +123,8 @@ class BundleReadiness(unittest.TestCase):
     def test_cache_repairs_same_size_corruption(self):
         self.fixture()
         folder = Path(self.prepare())
-        for name in ('runtime/node/node.exe', 'runtime/python/pythonw.exe', 'mvp/vision/game_states.py'):
+        for name in ('runtime/node/node.exe', 'runtime/python/pythonw.exe', 'mvp/vision/game_states.py',
+                     'mvp/data/mvp-data.json', 'mvp/data/winrate.json'):
             with self.subTest(name=name):
                 target = folder / name
                 before = target.read_bytes()

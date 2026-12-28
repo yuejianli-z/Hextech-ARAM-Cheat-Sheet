@@ -13,8 +13,20 @@ using System.Windows.Threading;
 internal sealed partial class LeagueSkin {
     // Only the visible desktop needs the catalog. Tray-only sessions stay lazy.
     internal bool EditingPlan { get { return library!=null && library.EditingPlan; } }
+    RuneLibrary.Bookmark bookmark;
+    void ReleaseLibrary(){
+        if(library==null || !library.CanRelease)return;
+        bookmark=library.Detach();
+        library=null;
+    }
     void EnsureLibrary(){
-        if(library==null)library=new RuneLibrary((Grid)Element("LibraryView"),delegate { return upgrading; });
+        if(library!=null)return;
+        library=new RuneLibrary((Grid)Element("LibraryView"),delegate { return upgrading; });
+        library.PlanSaveError=failed=>{
+            if(failed) Report("editor","P04","个人套路未保存，请稍后重试。");
+            else Report("editor");
+        };
+        library.Resume(bookmark);
     }
     internal void PrepareLibrary(){
         EnsureLibrary();
@@ -122,6 +134,24 @@ internal sealed partial class RuneLibrary {
         b.Tag=selected?"selected":"";
         return b;
     }
+    internal sealed class Bookmark {
+        internal int rune;
+        internal string route,heroes,runes;
+    }
+    internal bool CanRelease { get { return !busy && !EditingPlan; } }
+    internal Bookmark Detach() {
+        // Normal navigation resets filters and starts on the hero chooser. Only
+        // these preferences persist across Open(). Never detach an unsaved edit.
+        if(!CanRelease)throw new InvalidOperationException();
+        bannerRequest++;
+        view.Children.Clear();
+        view.RowDefinitions.Clear();
+        return new Bookmark {rune=selectedRune,route=routeId,heroes=heroSort,runes=runeSort};
+    }
+    internal void Resume(Bookmark b) {
+        if(b==null)return;
+        selectedRune=b.rune;routeId=b.route;heroSort=b.heroes;runeSort=b.runes;
+    }
     internal bool WarmUp(){
         if(busy || edit!=null)return false;
         string bundle=Program.Bundle,profile=Program.Profile;
@@ -142,7 +172,8 @@ internal sealed partial class RuneLibrary {
     internal void Open(bool navigate=true) {
         if(busy || edit!=null)return;
         if(WarmUp()){
-            if(unreadable)LoadMine();
+            // Personal plans can change without a statistics update.
+            if(navigate || unreadable)LoadMine();
             if(navigate)Switch(0);
             return;
         }

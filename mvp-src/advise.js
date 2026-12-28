@@ -5,7 +5,13 @@ const fs = require('fs');
 const path = require('path');
 const { run } = require('./pipeline.js');
 const snapshots = require('./data-snapshot.js');
-const winrateData = snapshots.select();
+// Internal offer workers may be preloaded while a cache file is locked.
+// Only this opt-in pipe needs to know which file to check for recovery.
+const watchSnapshot = process.argv[2] === '--offer' && process.argv[3] === '--watch-snapshot';
+let lockedSource;
+const winrateData = snapshots.select(error => {
+  if (watchSnapshot && !lockedSource && error.path) lockedSource = error.path;
+});
 const data = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'mvp-data.json'), 'utf8'));
 // catalog 决定卡属于哪个选择池 (普通三档 / 主题 / 事件); 没有它就只能保守地不给排名。
 let table = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'augment-names.json'), 'utf8'))
@@ -99,6 +105,7 @@ function advise(inp) {
   }
   out.heldCoverage = { complete: false, source: 'active-summoner-augment-only' };
   out.playsForHero = data.plays.filter((p) => p.hero === inp.heroId).length;
+  if (lockedSource) out._retrySnapshot = lockedSource;
   return out;
 }
 

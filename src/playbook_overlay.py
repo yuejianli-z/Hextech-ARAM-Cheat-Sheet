@@ -1,5 +1,5 @@
 """Place the read-only game guide; only explicit guide controls receive input."""
-import json
+from data_integrity import load_source
 import time
 from typing import NamedTuple
 
@@ -44,14 +44,19 @@ class GamePreferences(NamedTuple):
 
 def read_game_settings(path):
     try:
-        config = json.loads(path.read_text(encoding='utf-8-sig'))
-    except (OSError, ValueError):
+        config = load_source(path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError, RecursionError):
         config = {}
     if not isinstance(config, dict):
         config = {}
     effect = config.get('choice_effect_mode')
     volume = config.get('recommendation_volume')
     width = config.get('draft_rank_frame_width')
+    # Another JSON writer can round-trip 0 and 3 as 0.0 and 3.0.
+    if type(volume) is float and 0 <= volume <= 100 and volume.is_integer():
+        volume = int(volume)
+    if type(width) is float and 1 <= width <= 5 and width.is_integer():
+        width = int(width)
     return GamePreferences(
         shift_paging=config.get('playbookShiftArrows') is not False,
         champion_portrait_on_cards=config.get('champion_portrait_on_cards') is True,

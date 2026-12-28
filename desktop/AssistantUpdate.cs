@@ -24,6 +24,18 @@ internal static class AssistantUpdate {
         return (int)response.StatusCode == 429 || (response.StatusCode == HttpStatusCode.Forbidden &&
             (response.Headers["X-RateLimit-Remaining"] == "0" || !String.IsNullOrEmpty(response.Headers["Retry-After"])));
     }
+    // Only throttle the fallback API in this process. A long valid server
+    // deadline must not cause retries early or block the desktop thread.
+    static DateTime ApiDeadline(DateTime now,double seconds) {
+        if (seconds>=(DateTime.MaxValue-now).TotalSeconds-1) return DateTime.MaxValue;
+        return now.AddSeconds(seconds);
+    }
+    static void ExtendCooldown(long ticks) {
+        for(;;) {
+            long seen=Interlocked.Read(ref apiRetryTicks);
+            if (seen>=ticks || Interlocked.CompareExchange(ref apiRetryTicks,ticks,seen)==seen) return;
+        }
+    }
     // The desktop can still reach Raw while the API quota is exhausted.
     static Version RequestBackup(Func<Uri, Version> request) {
         if (DateTime.UtcNow.Ticks < System.Threading.Interlocked.Read(ref apiRetryTicks))
@@ -35,15 +47,19 @@ internal static class AssistantUpdate {
                 var now = DateTime.UtcNow;
                 var until = now.AddMinutes(1);
                 long seconds;
-                if (Int64.TryParse(response.Headers["Retry-After"], out seconds) && seconds >= 60)
-                    until = now.AddSeconds(Math.Min(3660, (double)seconds + 1));
+                string after = response.Headers["Retry-After"];
+                DateTimeOffset retryAt;
+                if (Int64.TryParse(after, out seconds) && seconds >= 60)
+                    until = ApiDeadline(now,(double)seconds+1);
+                else if (after != null && TryRetryDate(after, out retryAt) && retryAt.UtcDateTime > until)
+                    until = ApiDeadline(now,(retryAt.UtcDateTime - now).TotalSeconds + 1);
                 if (response.Headers["X-RateLimit-Remaining"] == "0" &&
                     Int64.TryParse(response.Headers["X-RateLimit-Reset"], out seconds)) {
                     var epoch = new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc);
                     double wait = seconds - (now - epoch).TotalSeconds + 1;
-                    if (wait > (until - now).TotalSeconds) until = now.AddSeconds(Math.Min(3660, wait));
+                    if (wait > (until - now).TotalSeconds) until = ApiDeadline(now,wait);
                 }
-                System.Threading.Interlocked.Exchange(ref apiRetryTicks, until.Ticks);
+                ExtendCooldown(until.Ticks);
             }
             throw;
         }
@@ -190,12 +206,15 @@ internal static class AssistantUpdate {
         if (address.AbsoluteUri != RawManifest) return request(address);
         try { return request(address); }
         catch (WebException error) {
+            // Only a bare channel negotiation error may use the existing independent HTTPS fallback.
+            if (Terminal(error) && !(error.Status==WebExceptionStatus.SecureChannelFailure &&
+                error.InnerException==null && error.Response==null)) throw;
             var http = error.Response as HttpWebResponse;
             if (http != null && http.StatusCode != HttpStatusCode.RequestTimeout &&
                 (int)http.StatusCode < 500) throw;
             if (error.Response != null) error.Response.Close();
         }
-        catch (IOException) { /* connection interrupted while reading the body */ }
+        catch (IOException e) { if (Terminal(e)) throw; }
         return RequestBackup(request);
     }
 
@@ -230,7 +249,7 @@ internal static class AssistantUpdate {
         return StageUpgrade(expected,directory,progress,cancel,out digest,null,null);
     }
     internal static string StageUpgrade(Version expected, string directory, Action<int> progress,
-                                        CancellationToken cancel, out string digest, Result offer = null, Action<string> log = null) {
+                                        CancellationToken cancel, out string digest, Result offer = null, Action<string> log = null, Action<long> bytes = null) {
         digest = null;
         cancel.ThrowIfCancellationRequested();
         if (expected == null || expected.Build < 0 || expected.Revision >= 0)
@@ -244,7 +263,7 @@ internal static class AssistantUpdate {
             catch (WebException error) { throw new UpdateFailure(Failure(error)); }
             catch (ApiCooldown error) { throw new UpdateFailure(Failure(error)); }
         } else if (log != null) log("update manifest verified in this check");
-        string path = PackageDownload.Stage(expected,pinned,directory,progress,cancel,log);
+        string path = PackageDownload.Stage(expected,pinned,directory,progress,cancel,log,bytes);
         digest = pinned;
         return path;
     }
@@ -253,7 +272,66 @@ internal static class AssistantUpdate {
         internal UpdateFailure(string message) : base(message) {}
     }
 
+    internal static bool BlockedByProtection(Exception error) {
+        for (var e = error; e != null; e = e.InnerException) {
+            var native = e as System.ComponentModel.Win32Exception;
+            if (e.HResult == unchecked((int)0x800700E1) || e.HResult == unchecked((int)0x800700E2) ||
+                (native != null && (native.NativeErrorCode == 225 || native.NativeErrorCode == 226))) return true;
+        }
+        return false;
+    }
+
+    // A transport exception can wrap a policy block or a certificate error.
+    // Never retry these failures under a more generic IOException classification.
+    internal static bool Terminal(Exception error) {
+        if (BlockedByProtection(error)) return true;
+        for (var e=error; e!=null; e=e.InnerException) {
+            if (e is OperationCanceledException || e is UnauthorizedAccessException ||
+                e is InvalidDataException || e is System.Security.SecurityException ||
+                e is System.Security.Authentication.AuthenticationException ||
+                e is System.Security.Cryptography.CryptographicException) return true;
+            var web=e as WebException;
+            if (web!=null && (web.Status==WebExceptionStatus.TrustFailure ||
+                web.Status==WebExceptionStatus.RequestCanceled ||
+                web.Status==WebExceptionStatus.SecureChannelFailure)) return true;
+        }
+        return false;
+    }
+
+    static bool TryRetryDate(string after, out DateTimeOffset date) {
+        return DateTimeOffset.TryParseExact(after.Trim(),"r",System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AssumeUniversal,out date);
+    }
+
+    // Retry-After is a minimum, never truncate it to fit our wait budget.
+    // Only short service outages can use the existing bounded retry slots.
+    internal static bool RetryDelay(WebException error, int minimum, out int delay) {
+        delay=minimum;
+        if (Terminal(error)) return false;
+        var response=error.Response as HttpWebResponse;
+        if (response==null) return Transient(error);
+        int code=(int)response.StatusCode;
+        if (!(code==408 || code==500 || code==502 || code==503 || code==504)) return false;
+        string after=response.Headers["Retry-After"];
+        if (after==null) return true;
+        var invariant=System.Globalization.CultureInfo.InvariantCulture;
+        int seconds;
+        const int maxWait=8000;
+        if (Int32.TryParse(after.Trim(),System.Globalization.NumberStyles.None,invariant,out seconds)) {
+            if (seconds>maxWait/1000) return false;
+            delay=Math.Max(delay,seconds*1000);
+        } else {
+            DateTimeOffset date;
+            if (!TryRetryDate(after,out date)) return false;
+            double ms=(date-DateTimeOffset.UtcNow).TotalMilliseconds;
+            if (ms>maxWait) return false;
+            if (ms>delay) delay=(int)Math.Ceiling(ms);
+        }
+        return true;
+    }
+
     internal static bool Transient(WebException error) {
+        if (Terminal(error)) return false;
         var response = error.Response as HttpWebResponse;
         if (response != null) {
             string after = response.Headers["Retry-After"];
@@ -307,12 +385,13 @@ internal static class AssistantUpdate {
 
     // A late manual retry needs a new pin. Try Raw's explicit branch before falling back to Contents.
     static Published Recheck(Uri uri, CancellationToken cancel, Action<string> log) {
+        int delay;
         try { return Attempt(uri,cancel,log,true); }
         catch (WebException e) {
-            if (uri.AbsoluteUri != RawManifest || !Transient(e)) throw;
+            if (uri.AbsoluteUri != RawManifest || !RetryDelay(e,1000,out delay)) throw;
             if (e.Response != null) e.Response.Close();
         }
-        if (cancel.WaitHandle.WaitOne(1000)) cancel.ThrowIfCancellationRequested();
+        if (cancel.WaitHandle.WaitOne(delay)) cancel.ThrowIfCancellationRequested();
         return Attempt(new Uri(RawBranchManifest),cancel,log,true);
     }
 
@@ -325,6 +404,7 @@ internal static class AssistantUpdate {
             EnsureTls();
             Published verified = null;
             bool retryRaw = false, limited = false;
+            int rawDelay=1000;
             Func<Uri, Version> read = delegate(Uri endpoint) {
                 try {
                     var manifest = Attempt(endpoint,CancellationToken.None,record,false);
@@ -333,7 +413,7 @@ internal static class AssistantUpdate {
                         verified = manifest;
                     return manifest.Number;
                 } catch (WebException e) {
-                    if (endpoint.AbsoluteUri == RawManifest) retryRaw = Transient(e);
+                    if (endpoint.AbsoluteUri == RawManifest) retryRaw = RetryDelay(e,1000,out rawDelay);
                     throw;
                 } catch (IOException) {
                     if (endpoint.AbsoluteUri == RawManifest) retryRaw = true;
@@ -352,10 +432,10 @@ internal static class AssistantUpdate {
                 if (!retryRaw || (!limited && !Transient(e))) throw;
                 if (http != null) http.Close();
             }
-            catch (IOException) { if (!retryRaw) throw; }
+            catch (IOException e) { if (!retryRaw || Terminal(e)) throw; }
             // One bounded retry, never replay a rate-limited Contents request.
-            if (record != null) record("retry=raw delay=1000ms");
-            Thread.Sleep(1000);
+            if (record != null) record("retry=raw delay="+rawDelay+"ms");
+            Thread.Sleep(rawDelay);
             try {
                 Version result = read(new Uri(RawBranchManifest));
                 trusted = verified;
@@ -466,8 +546,8 @@ internal static partial class PackageDownload {
     const int MaxRedirects = 3;
     const int BufferSize = 65536;
 
-    internal static string Stage(Version expected, string sha256, string directory, Action<int> progress, CancellationToken cancel, Action<string> log = null) {
-        return StageCore(expected, sha256, directory, progress, cancel, Fetch, log);
+    internal static string Stage(Version expected, string sha256, string directory, Action<int> progress, CancellationToken cancel, Action<string> log = null, Action<long> bytes = null) {
+        return StageCore(expected, sha256, directory, progress, cancel, Fetch, log, bytes);
     }
 
     sealed class Reply : IDisposable {
@@ -486,10 +566,11 @@ internal static partial class PackageDownload {
         }
     }
 
-    static HttpWebRequest Request(Uri uri) {
+    static HttpWebRequest Request(Uri uri, long offset = 0) {
         var req = (HttpWebRequest)WebRequest.Create(uri);
         req.Method = "GET";
         req.AllowAutoRedirect = false;
+        if (offset > 0) req.AddRange(offset);
         req.AutomaticDecompression = DecompressionMethods.None;
         req.CachePolicy = new RequestCachePolicy(RequestCacheLevel.NoCacheNoStore);
         req.UserAgent = "HextechAssistant-Update";
@@ -499,8 +580,46 @@ internal static partial class PackageDownload {
         return req;
     }
 
-    static Reply Fetch(Uri uri, CancellationToken token) {
-        var req = Request(uri);
+    // Abort cannot unblock synchronous system proxy discovery. Resolve only
+    // this request's route off-thread, never send or touch staging on that
+    // worker. Hold the slot until discovery really returns, even after exit.
+    static readonly SemaphoreSlim RouteSlot = new SemaphoreSlim(1,1);
+    static void ResolveRoute(HttpWebRequest req, CancellationToken token) {
+        if (req.Proxy == null) return;
+        var clock = Stopwatch.StartNew();
+        int budget = req.Timeout;
+        if (!RouteSlot.Wait(budget,token))
+            throw new WebException("Proxy lookup timed out", WebExceptionStatus.Timeout);
+        Task<ServicePoint> route;
+        try {
+            route = Task.Run(delegate {
+                try {
+                    token.ThrowIfCancellationRequested();
+                    return req.ServicePoint;
+                } finally { RouteSlot.Release(); }
+            });
+        } catch { RouteSlot.Release(); throw; }
+        try {
+            int left = (int)Math.Max(0,budget-clock.ElapsedMilliseconds);
+            if (Task.WaitAny(new Task[]{route},left,token)<0)
+                throw new WebException("Proxy lookup timed out", WebExceptionStatus.Timeout);
+        } catch {
+            route.ContinueWith(t => {
+                var late = t.Exception.GetBaseException() as WebException;
+                if (late != null && late.Response != null) late.Response.Close();
+            }, TaskContinuationOptions.OnlyOnFaulted);
+            throw;
+        }
+        route.GetAwaiter().GetResult();
+        token.ThrowIfCancellationRequested();
+        long remaining = budget-clock.ElapsedMilliseconds;
+        if (remaining<=0) throw new WebException("Proxy lookup timed out", WebExceptionStatus.Timeout);
+        req.Timeout = (int)remaining;
+    }
+
+    static Reply Fetch(Uri uri, CancellationToken token, long offset) {
+        var req = Request(uri,offset);
+        ResolveRoute(req,token);
         var reply = new Reply();
         try {
             reply.Abort = token.Register(delegate {
@@ -513,7 +632,7 @@ internal static partial class PackageDownload {
             reply.Length = response.ContentLength;
             reply.Encoding = response.ContentEncoding;
             reply.Range = response.Headers[HttpResponseHeader.ContentRange];
-            if (reply.Status == 200) reply.Body = response.GetResponseStream();
+            if (reply.Status == 200 || reply.Status == 206) reply.Body = response.GetResponseStream();
             return reply;
         } catch {
             reply.Dispose();
@@ -534,37 +653,65 @@ internal static partial class PackageDownload {
         return next;
     }
 
-    static void Copy(Reply reply, Stream file, string digest, Action<int> progress, CancellationToken token) {
-        long declared = reply.Length, total = 0;
-        if (reply.Body == null || declared == 0 || declared < -1 || declared > MaxBytes ||
-            !String.IsNullOrEmpty(reply.Range) || (!String.IsNullOrEmpty(reply.Encoding) &&
-            !String.Equals(reply.Encoding, "identity", StringComparison.OrdinalIgnoreCase)))
+    // Only interruptions while reading the network stream may resume. A failed
+    // disk write, policy block or integrity check is terminal for this attempt.
+    sealed class Interrupted : IOException {
+        internal Interrupted(Exception inner) : base("下载连接中断。",inner) {}
+    }
+
+    static long ExpectedSize(Reply reply, long offset, long previous) {
+        if (reply.Body == null || reply.Length < -1 || reply.Length == 0 || reply.Length > MaxBytes ||
+            (!String.IsNullOrEmpty(reply.Encoding) && !String.Equals(reply.Encoding,"identity",StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("更新文件长度或格式无效。");
-        int last = 0;
-        var buffer = new byte[BufferSize];
-        using (var hash = SHA256.Create()) {
-            for (;;) {
-                token.ThrowIfCancellationRequested();
-                int count = reply.Body.Read(buffer, 0, buffer.Length);
-                token.ThrowIfCancellationRequested();
-                if (count == 0) break;
-                total += count;
-                if (total > MaxBytes || (declared > 0 && total > declared))
-                    throw new InvalidDataException("更新文件过大或响应长度错误。");
-                file.Write(buffer, 0, count);
-                hash.TransformBlock(buffer, 0, count, null, 0);
-                if (progress != null && declared > 0) {
-                    int percent = Math.Min(99, (int)(total * 100 / declared));
-                    if (percent > last) progress(last = percent);
-                }
-            }
-            if (total == 0 || (declared > 0 && total != declared))
-                throw new InvalidDataException("更新文件不完整。");
-            hash.TransformFinalBlock(buffer, 0, 0);
-            string actual = BitConverter.ToString(hash.Hash).Replace("-", "");
-            if (!String.Equals(actual, digest, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("更新文件校验失败。");
+        if (reply.Status == 200 && String.IsNullOrEmpty(reply.Range)) {
+            if (previous > 0 && reply.Length > 0 && previous != reply.Length)
+                throw new InvalidDataException("更新包长度已变化。");
+            return reply.Length > 0 ? reply.Length : previous;
         }
+        if (reply.Status != 206 || offset <= 0 || String.IsNullOrEmpty(reply.Range) || reply.Range.Length > 90)
+            throw new InvalidDataException("更新下载响应异常，HTTP " + reply.Status);
+        var range = System.Text.RegularExpressions.Regex.Match(reply.Range,
+            @"\Abytes ([0-9]{1,12})-([0-9]{1,12})/([0-9]{1,12})\z",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        long start, end, size;
+        if (!range.Success || !Int64.TryParse(range.Groups[1].Value,out start) ||
+            !Int64.TryParse(range.Groups[2].Value,out end) || !Int64.TryParse(range.Groups[3].Value,out size) ||
+            start != offset || end < start || end != size-1 || size > MaxBytes ||
+            (previous > 0 && size != previous) || (reply.Length > 0 && size-start != reply.Length))
+            throw new InvalidDataException("更新包分段信息不匹配。");
+        return size;
+    }
+
+    static void Copy(Reply reply, FileStream file, SHA256 hash, long size, Action<int> progress,
+                     Action<long> bytes, CancellationToken token) {
+        long total = file.Position;
+        int last = size > 0 ? (int)(total*100/size) : 0;
+        long next = total + 256*1024;
+        var buffer = new byte[BufferSize];
+        for (;;) {
+            token.ThrowIfCancellationRequested();
+            int count;
+            try { count = reply.Body.Read(buffer, 0, buffer.Length); }
+            catch (IOException error) {
+                if (AssistantUpdate.Terminal(error)) throw;
+                throw new Interrupted(error);
+            }
+            token.ThrowIfCancellationRequested();
+            if (count == 0) break;
+            total += count;
+            if (total > MaxBytes || (size > 0 && total > size))
+                throw new InvalidDataException("更新文件过大或响应长度错误。");
+            file.Write(buffer, 0, count);
+            hash.TransformBlock(buffer, 0, count, null, 0);
+            if (progress != null && size > 0) {
+                int percent = Math.Min(99, (int)(total * 100 / size));
+                if (percent > last) progress(last = percent);
+            } else if (bytes != null && size < 0 && total >= next) {
+                bytes(total);
+                next = total + 256*1024;
+            }
+        }
+        if (total == 0 || (size > 0 && total < size)) throw new Interrupted(null);
     }
 
     static void CheckVersion(string path, string version) {
@@ -573,32 +720,35 @@ internal static partial class PackageDownload {
             throw new InvalidDataException("下载的程序或版本不匹配。");
     }
 
-    // The release endpoint and its allowlisted redirects share a retry budget.
-    // Never log the signed redirect URL. No blind restart after writing any bytes.
-    static Reply OpenWithRetry(Uri uri, CancellationToken token,
-            Func<Uri,CancellationToken,Reply> fetch, ref int remaining, Action<string> log = null) {
-        for (;;) {
+    // Start each retry at the pinned release. Redirect URLs are temporary.
+    // The open file and incremental hash are private to this single update.
+    static Reply OpenBody(Uri uri, long offset, CancellationToken token,
+                          Func<Uri,CancellationToken,long,Reply> fetch, Action<string> log) {
+        for (int redirects = 0; ; ++redirects) {
             token.ThrowIfCancellationRequested();
             var clock = Stopwatch.StartNew();
-            string status = "unknown";
+            Reply reply = null;
             try {
-                var reply = fetch(uri,token);
-                status = "HTTP" + reply.Status;
-                return reply;
+                reply = fetch(uri, token, offset);
+                int code = reply.Status;
+                if (log != null) log("update file " + uri.Host + " HTTP" + code + " " + clock.ElapsedMilliseconds + "ms offset=" + offset);
+                if (code == 200 || code == 206) {
+                    var body = reply;
+                    reply = null;
+                    return body;
+                }
+                if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308) && redirects < MaxRedirects)
+                    uri = Redirect(reply.Location);
+                else throw new InvalidDataException("更新下载响应异常，HTTP " + code);
             } catch (WebException error) {
-                status = AssistantUpdate.ResponseStatus(error);
-                if (remaining == 0 || !AssistantUpdate.Transient(error)) throw;
-                if (error.Response != null) error.Response.Close();
-            } finally {
-                if (log != null) log("update file " + uri.Host + " " + status + " " + clock.ElapsedMilliseconds + "ms");
-            }
-            int delay = remaining-- == 2 ? 1000 : 2000;
-            if (token.WaitHandle.WaitOne(delay)) token.ThrowIfCancellationRequested();
+                if (log != null) log("update file " + uri.Host + " " + AssistantUpdate.ResponseStatus(error) + " " + clock.ElapsedMilliseconds + "ms");
+                throw;
+            } finally { if (reply != null) reply.Dispose(); }
         }
     }
 
     static string StageCore(Version expected, string digest, string directory, Action<int> progress,
-                            CancellationToken cancel, Func<Uri,CancellationToken,Reply> fetch, Action<string> log = null) {
+                            CancellationToken cancel, Func<Uri,CancellationToken,long,Reply> fetch, Action<string> log = null, Action<long> bytes = null) {
         cancel.ThrowIfCancellationRequested();
         if (expected == null || expected.Build < 0 || expected.Revision >= 0 ||
             expected.Major > 65535 || expected.Minor > 65535 || expected.Build > 65535 ||
@@ -615,30 +765,55 @@ internal static partial class PackageDownload {
         Uri uri = new Uri(Releases + version + "/" + name);
         bool created = false, verified = false;
         using (var limit = CancellationTokenSource.CreateLinkedTokenSource(cancel)) {
-            limit.CancelAfter(TimeSpan.FromMinutes(20));
+            // Allow slow but progressing transfers. Every request and synchronous
+            // read is still bounded to 30s, with a separate overall deadline.
+            limit.CancelAfter(TimeSpan.FromHours(2));
             var token = limit.Token;
             try {
                 if (progress != null) progress(0);
-                int remaining = 2;
-                for (int redirects = 0; ; ++redirects) {
-                    token.ThrowIfCancellationRequested();
-                    using (var reply = OpenWithRetry(uri,token,fetch,ref remaining,log)) {
-                        int code = reply.Status;
-                        if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
-                            && redirects < MaxRedirects) {
-                            uri = Redirect(reply.Location);
-                            continue;
+                long size = -1;
+                var elapsed = Stopwatch.StartNew();
+                using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                                                 BufferSize, FileOptions.SequentialScan)) {
+                    created = true;
+                    using (var hash = SHA256.Create()) {
+                        for (int attempt = 0; ; ++attempt) {
+                            token.ThrowIfCancellationRequested();
+                            string why;
+                            int delay=1000*(attempt+1);
+                            try {
+                                using (var reply = OpenBody(uri,file.Position,token,fetch,log)) {
+                                    size = ExpectedSize(reply, file.Position, size);
+                                    if (reply.Status == 200 && file.Position != 0) {
+                                        file.SetLength(0);
+                                        file.Position = 0;
+                                        hash.Initialize();
+                                        if (progress != null) progress(0);
+                                        if (log != null) log("update file full restart");
+                                    }
+                                    Copy(reply,file,hash,size,progress,bytes,token);
+                                }
+                                break;
+                            } catch (WebException error) {
+                                if (attempt >= 2 || !AssistantUpdate.RetryDelay(error,delay,out delay)) throw;
+                                why = AssistantUpdate.ResponseStatus(error);
+                                if (error.Response != null) error.Response.Close();
+                            } catch (Interrupted error) {
+                                why = error.InnerException == null ? "early-eof" : "read-io";
+                                if (attempt >= 2)
+                                    throw new AssistantUpdate.UpdateFailure(error.InnerException is TimeoutException ||
+                                        (error.InnerException is WebException && ((WebException)error.InnerException).Status==WebExceptionStatus.Timeout)
+                                        ? "下载超时，请稍后重试" : "下载中断，已保留当前版本");
+                            }
+                            if (log != null) log("update retry " + (attempt+1) + " reason=" + why + " delayMs=" + delay + " received=" + file.Position + " elapsedMs=" + elapsed.ElapsedMilliseconds);
+                            if (token.WaitHandle.WaitOne(delay)) token.ThrowIfCancellationRequested();
                         }
-                        if (code != 200) throw new InvalidDataException("更新下载响应异常，HTTP " + code);
-                        token.ThrowIfCancellationRequested();
-                        using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                                                         BufferSize, FileOptions.SequentialScan)) {
-                            created = true;
-                            Copy(reply, file, digest, progress, token);
-                            file.Flush(true);
-                        }
+                        hash.TransformFinalBlock(new byte[0],0,0);
+                        if (!String.Equals(BitConverter.ToString(hash.Hash).Replace("-",""),digest,StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("更新文件校验失败。");
                     }
-                    break;
+                    file.Flush(true);
+                    if (log != null) log("update file verified bytes=" + file.Position + " elapsedMs=" + elapsed.ElapsedMilliseconds);
                 }
                 token.ThrowIfCancellationRequested();
                 CheckVersion(path,version);
@@ -655,12 +830,13 @@ internal static partial class PackageDownload {
                     if (http != null) {
                         using (http) networkMessage = AssistantUpdate.IsLimited(http) ? "GitHub 限流，请稍后重试" :
                             "下载失败，HTTP " + (int)http.StatusCode;
-                    } else if (AssistantUpdate.Transient(web)) networkMessage = "下载连接中断，请重试";
+                    } else if (web.Status==WebExceptionStatus.Timeout) networkMessage="下载超时，请稍后重试";
+                    else if (AssistantUpdate.Transient(web)) networkMessage = "下载连接中断，请重试";
                     else networkMessage = AssistantUpdate.Failure(web);
                 }
                 cancel.ThrowIfCancellationRequested();
                 if (token.IsCancellationRequested) throw new TimeoutException("更新下载超时。");
-                if (web != null) throw new AssistantUpdate.UpdateFailure(networkMessage);
+                if (web != null && !AssistantUpdate.BlockedByProtection(web)) throw new AssistantUpdate.UpdateFailure(networkMessage);
                 throw;
             } finally {
                 if (created && !verified) {
