@@ -370,6 +370,98 @@ class ChoiceOfferVisit:
         return self.generation
 
 
+class _SameRim:
+    """One provisional display only. Never advance the accepted hand or start a clip."""
+    def __init__(self):
+        self.key = self.gap = self.ready = None
+
+    def observe(self, event):
+        if not self.key:
+            return
+        t, slots = event['t'], event.get('visible_slots') or ()
+        if (event['state'] != 'OPEN' or len(slots) != self.key[7]
+                or event.get('offerId') != self.key[3] or event.get('choiceKind') != self.key[6]
+                or (event.get('liveSession'), event.get('liveRecovery')) != self.key[:2]
+                or not 0 < t-self.at <= 1.25):
+            self.key = None
+            return
+        names = tuple(s[0] if len(s) == 1 else None for s in slots)
+        self.at = t
+        if self.gap is None and names == self.names:
+            return
+        if self.ready is not None and self.ready[1] not in self.used:
+            self.key = None
+            return
+        if self.gap is None and names.count(None) == 1 and sum(map(len, slots)) == len(slots)-1:
+            i = names.index(None)
+            if (i != self.item[0] and i not in self.used and
+                    all(a == b for j,(a,b) in enumerate(zip(names,self.names)) if j != i)):
+                self.gap, self.ready = (t, i), None
+                return
+        if self.gap is not None and all(names):
+            start,i = self.gap
+            if (.12 <= t-start <= .6 and len(set(names)) == len(names)
+                    and all((a != b) == (j == i) for j,(a,b) in enumerate(zip(names,self.names)))):
+                self.ready, self.gap = (t, i, names), None
+                return
+        self.key = None
+
+    def admit(self, policy, glow, key, offer, rows, choices, visit, now):
+        if not self.key and visit is None:
+            return False
+        admitted = policy.recommendation_visit
+        if (visit is not None and self.key and self.key == key and self.ready is None
+                and self.gap is None and self.at == policy.window_at and choices == (self.item,)):
+            return False
+        if (not key or key[-1] != 'full' or key[6] == 'stat_shard' or not key[0] or key[1] is None
+                or not key[4] or not key[5] or key != glow.offer_key or not policy.choice_evidence_complete
+                or not policy.matches_hand(offer) or offer.get('heroId') != key[5]
+                or (offer.get('liveSession'), offer.get('liveRecovery')) != key[:2]
+                or not admitted.same_owner(*key[4:6]) or not admitted.observation
+                or admitted.observation[0] != key[3]
+                or not offer.get('choiceComplete') or offer.get('recognizing')
+                or offer.get('statisticsCurrent') is False or offer.get('slots') != policy.window_slots):
+            self.key = None
+            return False
+        if (len(choices) != 1 or choices[0][3] != 'win' or glow.delivered != {choices[0]}
+                or len(rows) != key[7] or len(rows) not in (3,4)):
+            self.key = None
+            return False
+        item = choices[0]
+        cards = tuple((r.get('id'), r.get('tier')) for r in rows)
+        if (not 0 <= item[0] < len(cards) or cards[item[0]] != item[1:3]
+                or len(set(c[0] for c in cards)) != len(cards)
+                or any(not c or tier not in ('silver','gold','prismatic') for c,tier in cards)):
+            self.key = None
+            return False
+        if visit is not None:
+            self.key, self.item, self.cards, self.at = key, item, cards, policy.window_at
+            self.names = tuple(s[0] for s in policy.window_slots)
+            self.used, self.gap, self.ready = set(), None, None
+            self.floor = admitted.evidence_floor
+            return False
+        if key != self.key or item != self.item or glow.entry_items or not glow.sound_visit:
+            self.key = None
+            return False
+        if not self.ready or self.gap is not None:
+            return False
+        t,i,names = self.ready
+        if (not 0 <= now-self.at <= 1.25 or (i not in self.used and now-t > .5)
+                or offer.get('capturedAt') != t
+                or tuple(s[0] for s in policy.window_slots) != names
+                or self.floor != admitted.evidence_floor):
+            self.key = None
+            return False
+        if i not in self.used:
+            if (self.cards[i][0] == cards[i][0] or any(a != b for j,(a,b) in
+                    enumerate(zip(self.cards,cards)) if j != i)):
+                self.key = None
+                return False
+            self.used.add(i)
+            self.names, self.cards = names, cards
+        return cards == self.cards
+
+
 class DisplayPolicy:
     PICK_TTL = 40
     STATE_TTL = 12
@@ -402,6 +494,7 @@ class DisplayPolicy:
         self.choice_kind = None
         self.appearance_at = None
         self.recommendation_visit = ChoiceOfferVisit(log)
+        self.same_rim = _SameRim()
         self.choice_detection_gap = False
         self.choice_partial_at = None
         self.choice_blank_at = None
@@ -420,6 +513,7 @@ class DisplayPolicy:
         slots = event.get('visible_slots') or []
         if state == 'OPEN' and (not offer_id or len(slots) not in (3, 4)):
             return False
+        self.same_rim.observe(event)
         self.recommendation_visit.note_observation(state, offer_id, slots, stamp)
         self.choice_evidence_complete = state == 'OPEN' and all(slots)
         kind = event.get('choiceKind')

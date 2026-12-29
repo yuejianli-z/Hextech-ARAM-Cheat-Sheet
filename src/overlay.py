@@ -16,7 +16,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from perf_runtime import configure_threads,Metrics,HEAVY_WORK
+from perf_runtime import loop_progress, configure_threads,Metrics,HEAVY_WORK
 from scan_gate import PAGE_CLOSE_PROBES, ScanWindow
 configure_threads()
 METRICS=Metrics('overlay')
@@ -220,12 +220,13 @@ def _record_footer(retry, key, shower, dismissed, started):
     if not diagnostic or dismissed:
         return
     reason = ('detail' if lane else 'frame_missing' if not layout else
+              'compact_recheck' if probe and layout.get('_compactChecks') else
               'no_safe_gap' if probe else 'ready' if placed else 'upload')
     diagnostic.update(at=round(time.time(), 3), count=len(rows), missing=missing, reason=reason)
     log('卡底补位 ' + json.dumps(diagnostic, separators=(',', ':')))
 
 
-def _read_card_layout(capture, rect, count, heights, rows, style, measure_live, retry=None):
+def _read_card_layout(capture, rect, count, heights, rows, style, measure_live, retry=None, *, visible=False):
     """Use one partial read on verified geometry. Re-evaluate the whole scene on fallback."""
     import choice_layout
     if type(capture) is mss.MSS:
@@ -255,7 +256,20 @@ def _read_card_layout(capture, rect, count, heights, rows, style, measure_live, 
                     else:
                         if retry and retry['frames'] == frames:
                             layout = retry
-                        layout = choice_layout.fit_live_footers(frame, layout, rows, style)
+                        # Prioritize empty slots. After they are filled, allow
+                        # three bounded promotion probes on the existing timer.
+                        checks = layout.get('_compactChecks', 0)
+                        promote = checks > 0
+                        layout = choice_layout.fit_live_footers(
+                            frame, layout, rows, style, revisit=promote, visible=visible)
+                        if not layout['needsFooterProbe'] and any(
+                                h == 90 and i in layout.get('_fullSizeBlocked', {})
+                                for i,h in enumerate(layout['footerHeights'], 1)):
+                            checks = checks-1 if promote else 3
+                            layout['_compactChecks'] = checks
+                            layout['needsFooterProbe'] = checks > 0
+                        else:
+                            layout.pop('_compactChecks', None)
                 elif lane and layout is None:
                     layout = dict(frames=frames, frameSize=list(frame.size), bands=None)
                 return layout, lane
@@ -621,7 +635,8 @@ class Shower:
                     try:
                         layout, self.choice_detail_lane = _read_card_layout(
                             self.choice_capture(), p.target_rect, count, heights, rows, style,
-                            measure_live, previous if measure_again else None)
+                            measure_live, previous if measure_again else None,
+                            visible=bool(was_placed and mini and mini.visible))
                     finally:
                         # MSS keeps its last GDI bitmap. Live play next probes much
                         # smaller strips, so retire this large bitmap before rendering.
@@ -635,11 +650,14 @@ class Shower:
                 # Keep a verified partial row and its ranks on screen while
                 # probing the remaining slots. Never carry them to another hand.
                 if (retry_only and measure_again and layout and not self.choice_detail_lane
-                        and layout.get('needsFooterProbe') and layout['frames'] == previous['frames']
+                        and (layout.get('needsFooterProbe') or previous.get('_compactChecks'))
+                        and layout['frames'] == previous['frames']
                         and layout.get('bands') == previous.get('bands')
                         and (not layout.get('bands') or (was_placed and mini and mini.visible))
                         and p.visible and self.owner_visible()):
                     previous['_footerWitnesses'] = layout.get('_footerWitnesses', ())
+                    previous['needsFooterProbe'] = layout['needsFooterProbe']
+                    previous['_compactChecks'] = layout.get('_compactChecks', 0)
                     self.choice_probe = previous  # Preserve an in-flight visibility check.
                     self.inline_placed = was_placed
                     return True
@@ -1912,6 +1930,7 @@ def main():
 
     try:
         while not os.path.exists(STOP):
+            loop_progress.tick()
             tick_started = time.monotonic()
             sh.choice_glow.trim_idle(tick_started)
             sync_mode()
@@ -2182,6 +2201,12 @@ def main():
                         f'面板停用={bool(guide.panel and guide.panel.disabled)}')
                 guide.hide()
                 mode=None
+            # Only time a stable, recognized foreground hand. Menus, deliberate
+            # dismissals, detection gaps and shard selection cancel this timer.
+            if (mode == 'recognizing' and policy.native_tracking
+                    and current_pick and live_match and focused and policy.choice_kind != 'stat_shard'
+                    and any(policy.window_slots)):
+                loop_progress.expect(6, (policy.epoch, policy.offer_id, policy.window_slots))
             if mode=='recognizing' and policy.native_tracking and not scene:
                 mode = None
             if scene=='pick' and mode=='recognizing' and (
@@ -2310,6 +2335,11 @@ def main():
                         last_signature = None
                         time.sleep(.04)
                         continue
+            if (mode == 'pick' and current_pick and focused and not sh.choice_suspended
+                    and sh.dismissed_views.get('inline') != sh.visit and (not getattr(sh, "inline_placed", False)
+                    or not getattr(sh.comparison_panel, "visible", False))
+                    and sh.choice_detail_lane != "blocked" and policy.native_tracking and any(policy.window_slots)):
+                loop_progress.expect(7, (policy.epoch, policy.offer_id, policy.window_slots))
             layout = sh.choice_probe or {}
             if (mode=='pick' and current_pick and sh.mode=='pick' and not sh.choice_suspended
                     and sh.dismissed_views.get('inline') != sh.visit and not sh.choice_detail_lane
@@ -2321,19 +2351,42 @@ def main():
                     evidence_time=policy.window_at, evidence_complete=policy.choice_evidence_complete)
                 choices = glow_recommendations(dict(offer, guideHeld=tuple(guide.progress.held)),
                                                rows, policy.window_slots, guide.followed, style=CLIP_STYLE)
+                # The detector keeps the offer across individual rerolls. A new
+                # match, recovery, owner, batch or follow choice must re-arm it.
+                offer_key = ((policy.live_session, policy.live_recovery, policy.epoch, policy.offer_id,
+                              target[0], policy.state.get('heroId'), policy.choice_kind,
+                              len(policy.window_slots), guide.follow_revision, settings.choice_effect_mode)
+                             if policy.native_tracking and policy.offer_id else None)
                 if focused and settings.choice_effect_mode == 'full' and policy.choice_evidence_complete:
-                    sh.choice_glow.prewarm(choices, hand=(policy.offer_id, policy.window_slots))
+                    sh.choice_glow.prewarm(choices, hand=(offer_key, choices), offer_key=offer_key)
                 selected = choices if offer_visit is not None else ()
+                # Retain only an already presented rim. Do not confirm an unresolved
+                # visit, advance sparks, re-arm audio, or restore a partially read hand.
+                rim = policy.same_rim
+                if not focused or not policy.choice_evidence_complete and rim.gap is None:
+                    rim.key = None
+                elif (policy.choice_evidence_complete and offer.get('choiceComplete')
+                      and sh.inline_placed and not layout.get('needsFooterProbe')
+                      and len(layout.get('bands') or ()) == len(rows) and all(layout['bands'])
+                      and rim.admit(policy, sh.choice_glow, offer_key, offer, rows,
+                                    choices, offer_visit, time.time())):
+                    selected = choices
+                    sh.choice_glow.show(p, layout, selected, sh.choice_glow.sound_visit, rows,
+                                        interactive=True, style=CLIP_STYLE, sound=False, allow_entry=False,
+                                        effect_mode='full', volume=settings.recommendation_volume,
+                                        offer_key=offer_key)
+                    sh.choice_glow.keep_text_above(p,sh.comparison_panel,guide.panel)
                 if offer_visit is not None:
                     visit = (offer_visit, guide.follow_revision)
                     with METRICS.span('choice_light_presentation'):
                         sh.choice_glow.show(p, layout, selected, visit, rows, interactive=focused,
                                             style=CLIP_STYLE, sound=settings.recommendation_sound,
-                                            effect_mode=settings.choice_effect_mode, volume=settings.recommendation_volume)
+                                            effect_mode=settings.choice_effect_mode, volume=settings.recommendation_volume,
+                                            offer_key=offer_key)
                         sh.choice_glow.keep_text_above(p,sh.comparison_panel,guide.panel)
                         if focused:
                             guide.update_pick_sparks(visit)
-                else:
+                elif not selected:
                     sh.choice_glow.hide()
                 if settings.card_hover_blue_edge and focused:
                     hover_visit = (policy.epoch, offer.get('offerId'), tuple(tuple(slot) for slot in policy.window_slots))

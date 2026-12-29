@@ -75,6 +75,7 @@ def running_instance():
 
 
 _health_error = None
+_progress_reader = None
 
 
 def _publish_health(path, data):
@@ -101,6 +102,11 @@ def write_health(procs, state='running'):
             _health_error = ('poll', code)
         return
     try:
+        if _progress_reader is not None and state == 'running':
+            try:
+                data['progress'] = _progress_reader.read(data['workers'])
+            except Exception:
+                data['progress'] = 5  # Diagnostics must never interrupt supervision.
         _publish_health(HEALTH, data)
     except OSError as error:
         code = getattr(error, 'winerror', None) or error.errno or -1
@@ -260,7 +266,9 @@ def _spawn(name, cmd, feed_env):
         sink = subprocess.DEVNULL
     try:
         return subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW, cwd=HERE,
-                                env=feed_env if name != '面板' else None,
+                                env=feed_env if name != '面板' else (
+                                    dict(os.environ, HD_LOOP_SESSION=feed_env['HD_LOOP_SESSION'])
+                                    if feed_env and 'HD_LOOP_SESSION' in feed_env else None),
                                 stdin=subprocess.DEVNULL, stdout=sink, stderr=sink)
     finally:
         if sink != subprocess.DEVNULL:
@@ -338,7 +346,12 @@ def _run():
 
     # Keep the same channel for worker restarts, never across desktop runs.
     import live_feed
+    from perf_runtime import ProgressReader
+    global _progress_reader
+    session = os.urandom(16).hex()
+    _progress_reader = ProgressReader(session)
     feed_env = dict(os.environ, **{live_feed.ENV: os.urandom(16).hex()})
+    feed_env['HD_LOOP_SESSION'] = session
     jobs = [
         ('检测', [sys.executable, os.path.join(HERE, 'watch_slots.py')]),
         ('推荐', [sys.executable, os.path.join(HERE, 'live_advisor.py')]),

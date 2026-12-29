@@ -6,7 +6,15 @@ A Windows companion for League of Legends ARAM: Mayhem on the Chinese servers. C
 
 **[Windows x64 download](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [User guide](docs/guide.en.md) · [Issues](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
-**Upgrading from 0.1.94?** Click 下载新版 0.2.38 to open GitHub and download the EXE under Assets. Save any pending edits, then run the new file. You can leave the old app open. No separate uninstall is needed. Saved settings, personal builds and launch preferences carry over for the same Windows user.
+**Upgrading from 0.1.94?** Click 下载新版 0.2.40 to open GitHub and download the EXE under Assets. Save any pending edits, then run the new file. You can leave the old app open. No separate uninstall is needed. Saved settings, personal builds and launch preferences carry over for the same Windows user.
+
+### 0.2.40 · Card details and recommendation diagnostics
+
+- Small or missing stats at the bottom of a card can return to full size when the animation clears. With full effects enabled, a recommendation that stays in the same slot can keep glowing without replaying its entrance and sound.
+- If all five checks pass but recommendations are missing, use **复制诊断信息** (Copy diagnostics) or **导出报告** (Export report) in the upper right of the main window. Both are also available while idle.
+- The companion polls less while idle and reuses confirmed team information during loading. Game reconnects during loading and ACE errors remain under investigation.
+
+[Release notes and known issues](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/tag/v0.2.40) · [Troubleshooting](docs/guide.en.md#updates-and-troubleshooting)
 
 ### 0.2.38 · Champion select, rerolls and recovery
 
@@ -45,7 +53,7 @@ Win rates, Augments and items update separately while the app is idle. The Data 
 
  [Player data](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [Sync history](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [Download checks](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
 
-Under **Assets**, download the versioned **.exe** and double-click it. You can also [download 0.2.38 directly](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.38/HextechAssistant-0.2.38.exe). **Code → Download ZIP** and **Source code** contain source files only.
+Under **Assets**, download the versioned **.exe** and double-click it. You can also [download 0.2.40 directly](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.40/HextechAssistant-0.2.40.exe). **Code → Download ZIP** and **Source code** contain source files only.
 
 The app uses Simplified Chinese Windows OCR. In game, set **Esc → Video → Window Mode → Borderless**. Windows may ask for administrator approval at launch so the app can read client information and detect the `~` key in game. Check 运行状态 (Status) to see the permissions in use. [Troubleshoot launch errors, update checks and frame drops](docs/guide.en.md#updates-and-troubleshooting)
 

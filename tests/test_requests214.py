@@ -139,6 +139,7 @@ class RequestBoundaries(unittest.TestCase):
             with self.subTest(kind=kind):
                 calls, rows = replay([frame]*25)
                 expected = {
+                    'lobby': (13,0,0,0,0),  # first tick, then every other tick
                     'draft': (25,25,0,0,0), 'pending': (25,25,0,25,0), 'custom': (25,25,0,25,0),
                     'ordinary': (25,25,0,0,0), 'ai': (25,25,0,0,0),
                     'loading': (5,1,5,0,25), 'waiting': (5,0,5,0,25),

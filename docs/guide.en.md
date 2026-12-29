@@ -8,14 +8,14 @@
 
 The interface and card recognition target Simplified Chinese. The Chinese menu labels below match the app. In these menus, 符文 refers to the Augments offered during the match.
 
-1. **Download and run** the versioned EXE under Assets, such as `HextechAssistant-0.2.38.exe`. The first launch unpacks its runtimes, assets and offline database. You do not need to install Python or Node.js separately. You can compare the file's SHA-256 with `SHA256SUMS.txt` from the same release.
+1. **Download and run** the versioned EXE under Assets, such as `HextechAssistant-0.2.40.exe`. The first launch unpacks its runtimes, assets and offline database. You do not need to install Python or Node.js separately. You can compare the file's SHA-256 with `SHA256SUMS.txt` from the same release.
 2. **Check OCR.** In 运行状态 (Status), check that Chinese OCR is ready and the win rate data is loaded. If OCR is missing, open 启动与诊断 → 中文识别 and click 安装 Windows 中文识别. Follow the Windows prompts. Installation may require internet access and system approval.
 3. **Use Borderless mode.** In a match, go to **Esc → Video → Window Mode → Borderless → Confirm**. This lets the overlay appear above the game. The app reads this setting and leaves changes to you.
 4. **Choose how the app starts and exits.** Both options under 启动与诊断 → 游戏联动 are on by default for a new installation. You can change either independently. Updates keep your preferences.
 
 ### Administrator access at launch
 
-0.2.38 needs administrator access to run recommendations. When a signed-in administrator starts the app manually or through League, Windows may ask for confirmation. If you cancel, the app stops this launch and shows AUTH-1223. It will not repeatedly prompt during the same attempt.
+0.2.40 needs administrator access to run recommendations. When a signed-in administrator starts the app manually or through League, Windows may ask for confirmation. If you cancel, the app stops this launch and shows AUTH-1223. It will not repeatedly prompt during the same attempt.
 
 If you see AUTH-01, use a local administrator account. Windows can ask again on a later start. Opening an already running app from the tray does not start a second copy.
 
@@ -27,7 +27,7 @@ If a security tool blocks the file, keep it quarantined. Record the version, det
 Open PowerShell in the download folder. Adjust the filename if needed.
 
 ```powershell
-Get-FileHash -LiteralPath .\HextechAssistant-0.2.38.exe -Algorithm SHA256
+Get-FileHash -LiteralPath .\HextechAssistant-0.2.40.exe -Algorithm SHA256
 ```
 
 Compare the entire hash for the same file and release. If it differs, do not run the file. Download it again from the release page.
@@ -82,7 +82,7 @@ In 助手设置 → 符文选卡, preview card layouts, choose full, static or n
 - **Start with an Augment.** In 数据库 → 符文, search by name, mechanic or effect. See which champions often finish games with it and how those games turn out.
 - **Make a build.** On a champion page choose 复制 (Copy) or ＋ 新建 (New). Edit core picks, alternatives, items and strategy. Choose 存为草稿 (Save draft) or 保存并上场 (Save and enable). You can set a default for the champion. Personal builds stay on this PC, with up to four active per champion.
 
-Version 0.2.38 includes China server patch 16.24, data batch 28, through 18 December 2026 at 01:00 Beijing time (UTC+8). It covers **173 champions and 238 Augments**. There are 216 champion-specific guide entries across 104 champions, plus one statistical fallback for every champion, for **389 entries**. The 69 champions without authored guides still have a fallback.
+Version 0.2.40 includes China server patch 16.24, data batch 28, through 18 December 2026 at 01:00 Beijing time (UTC+8). It covers **173 champions and 238 Augments**. There are 216 champion-specific guide entries across 104 champions, plus one statistical fallback for every champion, for **389 entries**. The 69 champions without authored guides still have a fallback.
 
 The database keeps the complete list. In a match, up to five builds appear. Guides and enabled personal builds share the first four slots. The final slot is reserved for 高胜率组合, a fallback based on individual Augment and item statistics. **There is no measured win rate for the build as a whole.**
 
@@ -102,11 +102,11 @@ The database keeps the complete list. In a match, up to five builds appear. Guid
 
 ## Updates and troubleshooting
 
-**Upgrading from 0.1.94.** Click 下载新版 0.2.38 in the lower left or use the notification to open GitHub. Download the new EXE from Assets on the [release page](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) and save any pending edits. Run the new EXE and check that the version in the lower left reads 0.2.38. You can leave the old app open and skip uninstalling it. If you see a message that the old app is still running, quit it from the system tray and reopen the new EXE.
+**Upgrading from 0.1.94.** Click 下载新版 0.2.40 in the lower left or use the notification to open GitHub. Download the new EXE from Assets on the [release page](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) and save any pending edits. Run the new EXE and check that the version in the lower left reads 0.2.40. You can leave the old app open and skip uninstalling it. If you see a message that the old app is still running, quit it from the system tray and reopen the new EXE.
 
-**How does 0.2.38 update?** Starting the installed app manually or through League triggers one version check. Restoring it from the tray does not. The lower left shows progress and offers a manual check. A notification also appears for new versions. Save or cancel pending edits first. The app waits for data sync and checks the downloaded file before restarting. Recommendations may briefly disappear if the app restarts during a match. Windows may ask you to confirm.
+**How does 0.2.40 update?** Starting the installed app manually or through League triggers one version check. Restoring it from the tray does not. The lower left shows progress and offers a manual check. A notification also appears for new versions. Save or cancel pending edits first. The app waits for data sync and checks the downloaded file before restarting. Recommendations may briefly disappear if the app restarts during a match. Windows may ask you to confirm.
 
-**What if a download fails?** Starting with 0.2.38, the updater retries temporary transfer failures up to two times and can resume a partial download during the same attempt if the server supports it. A checksum mismatch aborts installation. Your current version stays installed. The older updater still handles the first download of 0.2.38. If it fails, get the new EXE from [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) and run it without uninstalling first.
+**What if a download fails?** Starting with 0.2.38, the updater retries temporary transfer failures up to two times and can resume a partial download during the same attempt if the server supports it. A checksum mismatch aborts installation. Your current version stays installed. When upgrading from an earlier version, the installed updater handles the download. If it fails, get the new EXE from [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) and run it without uninstalling first.
 
 **What happens to my settings and old versions?** Under the same Windows account, the new version keeps saved settings and personal builds. If launch with League was enabled, it now opens the new version. If it was off, it stays off. Once the new version starts successfully, it cleans up verified older installations and caches. Downloaded EXEs, copies you made elsewhere and files still in use may remain. Use 海斗小抄 in the Start menu going forward. If the download or verification fails, the current version stays in place.
 
@@ -116,7 +116,8 @@ After a verified sync, recommendations drop unavailable augments and completed i
 
 | Symptom | First checks |
 | --- | --- |
-| Five checks pass but no recommendation appears | The checks describe the environment. Look for a separate warning from recognition, recommendations, the overlay or game state. Allow recovery to finish. If it stops, use the restart button and copy the error code. |
+| All five checks pass but no recommendation appears | The five checks cover setup. A separate warning may identify a stalled component (J01–J04) or missing progress information (J05). J06 means the matching recommendation has not arrived. J07 means the overlay has not confirmed the layout. Follow the recovery prompt and copy diagnostics if the issue persists. |
+| The game reconnects while loading | Rejoin the game first. After the match, note the time, any error code and whether the same issue has occurred with the companion closed. The cause is under investigation. |
 | Update confirmation is slow (U12) | Wait for the current operation to finish. Avoid starting another install. If it stays stuck, copy diagnostics. |
 | No EXE in the ZIP | Get the versioned EXE under Assets on the [release page](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest). The source archives contain no executable. |
 | Missing resources or a checksum error | Compare the EXE with SHA256SUMS.txt for that exact version. Download it again if the hash differs. If it matches, report the exact error, app version and free space on the system drive. |
@@ -142,7 +143,7 @@ The app reads local League interfaces, Champ Select logs and the saved window mo
 
 Update requests do not require a GitHub account or include your game account, screen images, logs or personal builds. “Star on GitHub” opens the repository in your browser. The app does not collect a GitHub username or check star status. Starring is optional.
 
-For a problem report, copy 复制诊断信息 while an error is active or 复制上次异常 after recovery in the same session. The startup error window offers 复制诊断. Review the text before [submitting an issue](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues). Include what you were doing when the error occurred. No automatic submission takes place.
+Use **复制诊断信息** (Copy diagnostics) or **导出报告** (Export report) in the upper right of the main window, even while idle. After recovery, **复制上次异常** copies the last error from the same session. If only the startup error dialog opens, use **复制诊断** there. The TXT report stays on your computer. Review it before [submitting an issue](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues) and include the time and what you were doing. The companion never sends the report automatically.
 
 Developers can consult [Build instructions](../BUILD.md) and [Data updates and tests](../cloud/README.md), both in Chinese. Rebuilding requires the matching release EXE for its third-party runtimes and prepared assets.
 

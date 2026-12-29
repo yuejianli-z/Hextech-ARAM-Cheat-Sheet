@@ -657,7 +657,36 @@ def _footer_witness(bright, x, start, band, shared_y):
         return x+left+first, band[1]+row, width, count
 
 
-def fit_live_footers(frame, layout, rows, style):
+def _footer_art(layout, index, row, key, rank_above):
+    x, y, right, bottom = layout['bands'][index]
+    art = _live_art(row, key, layout['footerHeights'][index], rank_above, right-x, bottom-y,
+                    layout.get('tightSides', {}).get(index),
+                    symbol_size=layout.get('footerSymbols', {}).get(index))
+    if key == 'signOnly' and index in layout.get('footerParts', {}):
+        art = _place_compact_parts(art, layout['footerParts'][index])
+    return art
+
+
+def _exclude_own_footer(bright, frame, layout, index, row, style, start):
+    # The compact ink was already placed on verified clear pixels. Remove
+    # only matching composited ink, never blank the entire compact band.
+    box = layout['bands'][index]
+    art = np.asarray(_footer_art(layout, index, row, style, True))
+    mask = bright[box[1]-start:box[3]-start]
+    yy, xx = np.nonzero((art[:,:,3] > 4) & (mask != 0))
+    if not yy.size:
+        return
+    actual = np.asarray(frame.crop(box))[yy,xx,:3].astype(np.int16)
+    rgba = art[yy,xx].astype(np.int32)
+    alpha = rgba[:,3:]
+    lower = (rgba[:,:3]*alpha)//255
+    upper = lower + (70*(255-alpha))//255
+    # Allow minor compositing differences at antialiased edges.
+    matches = ((actual >= lower-12) & (actual <= upper+12)).all(axis=1)
+    mask[yy[matches],xx[matches]] = 0
+
+
+def fit_live_footers(frame, layout, rows, style, *, revisit=False, visible=False):
     """Fit each footprint independently. A side badge is not a horizontal rule."""
     frames = layout['frames']
     heights = list(layout['footerHeights'])
@@ -672,7 +701,8 @@ def fit_live_footers(frame, layout, rows, style):
     blocked = dict(layout.get('_fullSizeBlocked', {}))
 
     for index, (row, rect, height) in enumerate(zip(rows, frames, heights, strict=True)):
-        if height is not None or row['id'] is None:
+        promoting = revisit and height == 90 and index+1 in blocked
+        if (height is not None and not promoting) or row['id'] is None:
             continue
         x, y, w, h = rect
         blocked.pop(index+1, None)
@@ -690,6 +720,8 @@ def fit_live_footers(frame, layout, rows, style):
         region = (x, start, x+w, end)
         bright = (frame.bright_footer(region) if isinstance(frame, CardSample)
                   else _bright_footer_pixels(np.asarray(frame.crop(region))))
+        if promoting and visible:
+            _exclude_own_footer(bright, frame, layout, index, row, style, start)
         # The center of the card carries the last line of body copy. Don't
         # jump over that line to fit the numbers into a paragraph gap.
         center = bright[:first[3]-start, round(w*.42):round(w*.58)]
@@ -700,7 +732,7 @@ def fit_live_footers(frame, layout, rows, style):
         compact = None
         if style == 'signOnly' and row['measured']:
             choices.extend(((90,'sides'), (90,'center')))
-        for size, pack in choices:
+        for size, pack in (choices[:1] if promoting else choices):
             box = first if size == 180 else place_footers([rect],frame.size,[90])['bands'][0]
             pixels = box[3]-box[1]
             # Measure the original approved layout, regardless of icon scaling.
@@ -742,12 +774,19 @@ def fit_live_footers(frame, layout, rows, style):
             new_top = start + best - top
             bands[index] = (x, new_top, x+w, new_top+pixels)
             heights[index] = size
+            if promoting:
+                tight.pop(index, None)
+                parts.pop(index, None)
+                symbols.pop(index, None)
             if style == 'signOnly' and row['measured']:
                 symbols[index] = _fit_symbol(row, size, pack, w, pixels, new_top-start, below, guard)
             if pack:
                 tight[index] = pack
             break
         else:
+            if promoting:
+                # Keep the previous safe compact layout without flicker.
+                continue
             recovered = (compact is not None and _compact_parts(
                 compact, guard, below, end-start-round(h*.046), copy_rows, pad))
             if not recovered:
@@ -760,9 +799,9 @@ def fit_live_footers(frame, layout, rows, style):
             bands[index] = (x, start+top, x+w, start+top+compact.height)
             heights[index], tight[index], symbols[index] = 90, 'sides', 28
 
-    if parts:
+    if parts or 'footerParts' in layout:
         layout = dict(layout, footerParts=parts)
-    if symbols:
+    if symbols or 'footerSymbols' in layout:
         layout = dict(layout, footerSymbols=symbols)
     result = dict(layout, bands=bands if any(bands) else None, footerHeights=heights,
                   evidence='verified-card-interiors', needsFooterProbe=missing, tightSides=tight)
@@ -1142,12 +1181,7 @@ def render_presets(layout, rows, key, *, rank_above=False):
     for index, (box, row, height) in enumerate(zip(bands, rows, layout['footerHeights'], strict=True)):
         if not box:
             continue
-        width, pixels = box[2] - box[0], box[3] - box[1]
-        preview = _live_art(row, key, height, rank_above, width, pixels,
-                            layout.get('tightSides', {}).get(index),
-                            symbol_size=layout.get('footerSymbols', {}).get(index))
-        if key == 'signOnly' and index in layout.get('footerParts', {}):
-            preview = _place_compact_parts(preview, layout['footerParts'][index])
+        preview = _footer_art(layout, index, row, key, rank_above)
         if 'rate_anchor' in preview.info:
             rate_anchors[index] = preview.info['rate_anchor']
         combined.alpha_composite(preview,

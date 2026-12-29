@@ -11,7 +11,7 @@ import mss
 from contextlib import closing
 try:ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:pass
-from perf_runtime import configure_threads,Metrics,HEAVY_WORK
+from perf_runtime import loop_progress, configure_threads,Metrics,HEAVY_WORK
 configure_threads()
 from PIL import Image
 from region_ocr import band_box
@@ -317,6 +317,7 @@ with mss.MSS() as sct, closing(live_feed.OfferSignal()) as advice_signal:
 
     while (END is None or time.monotonic() < END) and not os.path.exists(STOP):
         try:
+            loop_progress.tick()
             METRICS.flush()
             if slot_journal.pending_close is not None and slot_journal.retry_close():
                 advice_signal.notify()

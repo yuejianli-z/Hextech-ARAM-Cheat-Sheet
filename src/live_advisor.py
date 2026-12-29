@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from pathlib import Path
 from contextlib import closing, suppress
-from perf_runtime import HEAVY_WORK, Metrics
+from perf_runtime import loop_progress, HEAVY_WORK, Metrics
 
 
 @cache
@@ -1046,6 +1046,7 @@ def main():
             progress('实时顾问已启动, 等待弹窗...')
         detector = detector_rows(LOG, a.replay)
         for row in detector:
+            loop_progress.tick()
             metrics.flush()
             if row is None:
                 match.idle(time.monotonic())

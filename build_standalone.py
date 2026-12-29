@@ -209,7 +209,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from this tag')
     parser.add_argument('--sha256', required=True, help='Expected SHA-256 from this release')
-    parser.add_argument('--version', default='0.2.38')
+    parser.add_argument('--version', default='0.2.40')
     parser.add_argument('--check', action='store_true', help='Check unpacking and run offline tests')
     opts = parser.parse_args()
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 14):

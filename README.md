@@ -6,7 +6,15 @@
 
 **[下载 Windows 版](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [使用说明](docs/guide.md) · [反馈问题](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues)
 
-**从 0.1.94 升级**　看到「下载新版 0.2.38」后，点击进入 GitHub，在 Assets 中下载新版 EXE。先保存正在编辑的内容，直接打开新版即可，无需手动退出或卸载旧版。同一 Windows 账户下已保存的设置、自建套路和启动联动选择会沿用。
+**从 0.1.94 升级**　看到「下载新版 0.2.40」后，点击进入 GitHub，在 Assets 中下载新版 EXE。先保存正在编辑的内容，直接打开新版即可，无需手动退出或卸载旧版。同一 Windows 账户下已保存的设置、自建套路和启动联动选择会沿用。
+
+### 0.2.40 卡底恢复与推荐诊断
+
+- 选卡时，临时缩小或隐藏的卡底数字会在空间恢复后尝试复原。开启完整动效时，连刷其他位置后，原位没变的推荐卡会延续边光，减少重复入场和提示音。
+- 五项检查通过却没出推荐时，点主窗口右上角的**「复制诊断信息」或「导出报告」**，可以看到推荐停在哪一步。待机时也能用。
+- 大厅空闲时减少查询，加载时复用已确认的完整阵容。游戏加载重连与 ACE 报错仍在排查。
+
+[完整变化、实测结果和已知限制](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/tag/v0.2.40) · [更新与排查](docs/guide.md#更新与排查)
 
 ### 0.2.38 选人、换牌与异常恢复
 
@@ -45,7 +53,7 @@
 
 [数据分支](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data) · [同步记录](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/refresh-data.yml) · [下载检查](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions/workflows/check-download.yml)
 
-在下载页的 **Assets** 里下载带版本号的 **.exe**，双击运行。也可以[直接下载 0.2.38](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.38/HextechAssistant-0.2.38.exe)。**Code → Download ZIP** 和 **Source code** 是源码包，里面没有可运行的 EXE。
+在下载页的 **Assets** 里下载带版本号的 **.exe**，双击运行。也可以[直接下载 0.2.40](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.40/HextechAssistant-0.2.40.exe)。**Code → Download ZIP** 和 **Source code** 是源码包，里面没有可运行的 EXE。
 
 首次使用请确认 Windows 已安装简体中文 OCR，游戏内按 **Esc → 视频 → 窗口模式 → 无边框**。启动时 Windows 可能请求管理员授权，供助手读取客户端信息和检测游戏内的 `~` 键。可在「运行状态」查看实际权限。[启动报错、更新失败或掉帧怎么排查](docs/guide.md#更新与排查)
 

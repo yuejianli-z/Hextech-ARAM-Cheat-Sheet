@@ -33,7 +33,8 @@ class OverlayModeGate(unittest.TestCase):
         self.p = DisplayPolicy()
         self.sh = Mock(panel=None, draft_choice=None, mode=None)
         self.sh.choice_glow.detection_pause_at = None
-        self.env = dict(policy=self.p, sh=self.sh, last_state=None, state_visit=0,
+        from perf_runtime import LoopProgress
+        self.env = dict(loop_progress=LoopProgress(), policy=self.p, sh=self.sh, last_state=None, state_visit=0,
                         match_assets=MatchAssets(self.p.state),
                         next_settings_check=1000, **{name:Mock() for name in (
                             "guide", "status_badge", "time", "log", "previous_page", "next_page",

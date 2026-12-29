@@ -479,6 +479,7 @@ internal static partial class Program {
     [DataMember] public double wall;
     [DataMember] public string state;
     [DataMember] public Worker[] workers;
+    [DataMember] public int progress;
 }
 [DataContract] internal sealed class GameState {
     [DataMember] public string state;
@@ -581,6 +582,7 @@ internal sealed partial class AssistantWindow : Form {
     string checkDetail, checkCode;
     static string RuntimeCode(string fault,string detail) {
         if(fault==null)return "S00";
+        if(fault.StartsWith("J0",StringComparison.Ordinal))return fault;
         if(fault.StartsWith("exit-"))return "S"+fault.Substring(5);
         if(fault.StartsWith("start-"))return "B"+fault.Substring(6);
         if(fault=="access")return "H01";
@@ -668,6 +670,7 @@ internal sealed partial class AssistantWindow : Form {
     }
     void EnterStandby() {
         paused = false;
+        if(skin!=null)skin.Report("delivery");
         standby = true;
         emptyChecks = 0;
         dataUpdateBlocked = matchConfirmed = false;
@@ -1777,6 +1780,17 @@ internal sealed partial class AssistantWindow : Form {
         if (!Healthy(health,supervisor.Id,now,out reason)) {
             HealthIssue("workers-"+reason,reason,reason.StartsWith("暂时无法确认",StringComparison.Ordinal));
             return;
+        }
+        if (health.progress>=1 && health.progress<=4) {
+            string[] jobs={"检测","推荐","面板","对局状态"};
+            HealthIssue("J0"+health.progress,jobs[health.progress-1]+"进程仍在运行，但已超过 15 秒没有进展。",false);
+            return;
+        }
+        if (skin!=null) {
+            if (health.progress==5) skin.Report("delivery","J05","暂时无法核实后台工作进度，请检查诊断信息。");
+            else if (health.progress==6) skin.Report("delivery","J06","已识别卡牌，尚未收到匹配的推荐。请保留诊断信息。");
+            else if (health.progress==7) skin.Report("delivery","J07","已收到推荐，未确认卡面排版。请检查窗口遮挡或缩放。");
+            else skin.Report("delivery");
         }
         if (lastHeartbeat==null || health.wall!=lastHeartbeat.wall) {
             stable=SameWorkers(lastHeartbeat,health)?Math.Min(2,stable+1):1;

@@ -520,6 +520,8 @@ class ChoiceLights:
         self.pending_initial_entry = False
         self.pending_follow_change = False
         self.presented_entries = set()
+        self.offer_key = None
+        self.delivered = set()
         self.detection_pause_at = None
         self.detection_pause_used = 0.
         self.detection_gap_at = None
@@ -620,9 +622,17 @@ class ChoiceLights:
             self._warm_trim = square.release_entry_cache, (), dict(anchors=anchors,cancelled=self.trim_cancel)
         self._start_warmer()
 
-    def prewarm(self, choices, *, hand=None):
+    def _tail_only(self, choices, offer_key):
+        return (offer_key is not None and offer_key == self.offer_key and not self.entry_items
+                and choices and self.delivered.issuperset(choices))
+
+    def prewarm(self, choices, *, hand=None, offer_key=None):
         """Only warm the style/tier pairs seen in this match, never all variants."""
         if self._closed:
+            return
+        # After an idle trim the ongoing rim can load its own anchor. Do not
+        # re-open a retired entry movie for a cue that has already played.
+        if not self.warmed and self._tail_only(choices, offer_key):
             return
         pairs = [(_entry_effect(signal,square.DEFAULT_STYLE),tier,slot) for slot,_,tier,signal in choices]
         if not pairs:
@@ -726,7 +736,7 @@ class ChoiceLights:
             slot.raised = False
 
     def show(self, owner, layout, choices, visit, rows, interactive, style='tier-motion', sound=True,
-             *, allow_entry=True, effect_mode='full', volume=100):
+             *, allow_entry=True, effect_mode='full', volume=100, offer_key=None):
         if self._closed:
             return
         active = {item[0]:item for item in choices}
@@ -739,7 +749,8 @@ class ChoiceLights:
             # Static-only visits load native anchors but never call prewarm.
             # Give them the same short recovery window and one idle trim.
             if not self.warmed:
-                self._cancel_trim()
+                if not self._tail_only(choices, offer_key):
+                    self._cancel_trim()
                 self.anchor_cached = True
         elif fixed:
             self._defer_idle_trim()
@@ -749,6 +760,14 @@ class ChoiceLights:
             self.volume = volume
             self.audio.stop()
         new_visit = visit != self.sound_visit
+        # A reroll still invalidates every visible window until the detector
+        # confirms the new hand. Remember only the exact recommendations
+        # already presented, never pixels or a decision about the new winner.
+        if not fixed or offer_key is None or offer_key != self.offer_key:
+            self.delivered.clear()
+        else:
+            self.delivered.intersection_update(active.values())
+        self.offer_key = offer_key
         layout_paused_at = self.layout_pause_at
         self.layout_pause_at = None
         if layout_paused_at is not None and not new_visit and interactive and allow_entry and active:
@@ -787,7 +806,7 @@ class ChoiceLights:
                 self.log(f'推荐入场检查：候选={len(active)} 可交互={interactive} 允许入场={allow_entry} 套路切换={follow_changed}')
             if fixed and interactive and allow_entry:
                 self.entry_items.update(item for item in active.values()
-                                        if not follow_changed or item[3] != 'win')
+                                        if item not in self.delivered and (not follow_changed or item[3] != 'win'))
                 if active and (not follow_changed or self.entry_items):
                     self.pending_initial_entry = False
                     self.log(f'推荐入场已准许：候选={len(active)} 入场={len(self.entry_items)}')
@@ -798,7 +817,7 @@ class ChoiceLights:
             if interactive and allow_entry:
                 if self.pending_initial_entry and active:
                     self.entry_items.update(item for item in active.values()
-                                            if not self.pending_follow_change or item[3] != 'win')
+                                            if item not in self.delivered and (not self.pending_follow_change or item[3] != 'win'))
                     if not self.pending_follow_change or self.entry_items:
                         self.pending_initial_entry = False
                         self.log(f'推荐入场已准许：候选={len(active)} 入场={len(self.entry_items)}')
@@ -854,6 +873,14 @@ class ChoiceLights:
             else:
                 entering = glow.show(owner,layout['frames'],item,visit,interactive=interactive,rank=rank,now=now,
                                      style=style,allow_entry=can_enter,static=effect_mode == 'static')
+            if fixed and offer_key is not None and interactive and (glow.drawn or (instant and can_enter)):
+                # Match the original entry metric at the first accepted
+                # window upload, not when the recommendation was calculated.
+                if (not can_enter and not instant and item in self.delivered
+                        and item not in self.presented_entries):
+                    self.presented_entries.add(item)
+                    self.log(f'推荐延续已确认：位置={i + 1} 卡={item[1]} 信号={item[3]} 持续光提交时间={time.time():.3f}')
+                self.delivered.add(item)
             if fixed and can_enter and entering and item not in self.presented_entries:
                 self.presented_entries.add(item)
                 self.log(f'推荐入场帧已提交窗口：位置={i + 1} 卡={item[1]} 信号={item[3]} 片段={_entry_effect(item[3], style)} '

@@ -30,12 +30,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from perf_runtime import Metrics
+from perf_runtime import loop_progress, Metrics
 from event_journal import EventJournal, progress
 from live_feed import LiveFeedHealth  # Preserve the standalone API.
 from league_draft_log import DraftLog, KIWI_QUEUE_IDS, custom_game_flag, ordinary_aram
 
 URL = 'https://127.0.0.1:2999/liveclientdata/allgamedata'
+CLOCK_URL = 'https://127.0.0.1:2999/liveclientdata/gamestats'
 OFFLINE, IN_GAME, DEATH = 'offline', 'in_game', 'death'
 _HERE = os.path.dirname(os.path.abspath(__file__))
 try:
@@ -1529,7 +1530,10 @@ def champ_select_payload(now=None):
     previous = _pt_cache.get('phase')
     previous_log = _pt_cache.get('log_phase')
     fast = previous in _PREGAME or previous in (None, 'None', 'ChampSelect')
-    phase = lcu_phase(min_gap=_DRAFT_POLL if fast else _PHASE_CACHE)
+    gap = _DRAFT_POLL if fast else _PHASE_CACHE
+    if previous == 'Lobby' and previous_log in (None, 'Lobby'):
+        gap = .75  # Quiet lobby only. Queue, ready check and draft stay fast.
+    phase = lcu_phase(min_gap=gap)
     source = 'lcu-champ-select'
     _pt_cache['log_phase'] = None
     _pt_cache.pop('retry_on_draft', None)
@@ -1848,12 +1852,126 @@ class _IdleLiveProbe:
         return True
 
 
+def _full_teams(rows):
+    return (isinstance(rows, (tuple, list)) and len(rows) == 2
+            and all(isinstance(row, (tuple, list)) and len(row) == 5
+                    and all(type(cid) is int and cid > 0 for cid in row) for row in rows))
+
+
+class _LoadingReads:
+    """One confirmed KIWI draft only. Never pace a live match or its recovery."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.begin = self.next = None
+        self.first_try = None
+        self.empty = 0
+        self.seen = False
+        self.probe_at = None
+        self.frozen = None
+        self.full_at = None
+        self.clock_disabled = False
+
+    def wait_before_first(self, state, mode, phase, now):
+        if phase not in ('GameStart', 'InProgress') or _draft.get('launch_veto'):
+            self.reset()
+            return False
+        if self.begin is None:
+            if state != CHAMP_SELECT or mode != 'KIWI':
+                return False
+            self.begin = now
+        if self.seen or now < self.begin:
+            self.reset()
+            return False
+        # Reuse the existing process snapshot. A missing or stale observation
+        # cannot suppress a mid-game startup. No additional discovery calls.
+        if (self.first_try is None and _pt_cache.get('game_process') is False
+                and _pt_cache.get('process_probe_ids') is not None
+                and 0 <= time.time() - _pt_cache.get('process_probe_at', -1e10) < _PHASE_CACHE
+                and now - self.begin < 3.2):
+            return True
+        return self.next is not None and 0 < self.next - now <= 2.
+
+    def observed(self, sample, has_player, now, sent):
+        if self.begin is None:
+            return
+        if sample is None:
+            if self.seen:
+                self.reset()  # actual loss: enter the original recovery path
+                return
+            if self.first_try is None:
+                self.first_try = sent
+            # Charge a slow reply to this interval. Don't add a second
+            # wait after a timeout. Back off further only on a long stall.
+            self.next = sent + (.75 if sent - self.first_try < 12. else 1.95)
+            return
+        clock = sample.get('t')
+        if (sample.get('gameMode') != 'KIWI' or sample.get('isDead')
+                or not _finite_number(clock) or not 0 <= clock < 1):
+            self.reset()
+            return
+        self.seen = True
+        self.probe_at = now
+        self.frozen = None
+        if not has_player:
+            self.empty += 1
+            # Clock 0 without a player can persist throughout a failed launch.
+            # The publisher invalidated the frame on this actual observation.
+            self.next = now + (1.95 if self.empty >= 6 else 1.55 if self.empty >= 3 else .75)
+        else:
+            self.empty = 0
+            # Incomplete positions still get every tick. When all ten are
+            # present skip only one tick, within the shared frame's 1.25s TTL.
+            rows = (sample.get('loadingRoster') or {}).get('cardRows')
+            self.next = now + .75 if _full_teams(rows) else None
+            if (self.next is not None and sample.get('level') == 1
+                    and sample.get('respawn') == 0 and 0 < clock < .1):
+                self.frozen = clock
+                self.full_at = now
+
+    def can_use_clock(self, now):
+        # A fresh, fully populated loading frame only. The heartbeat still
+        # reads all players, even if the game clock never starts.
+        return (self.frozen is not None and not self.clock_disabled
+                and 0 <= now - self.full_at < HEARTBEAT and 0 <= now - self.probe_at < 1.2
+                and _pt_cache.get('phase') in ('GameStart', 'InProgress')
+                and not _draft.get('launch_veto'))
+
+    def hold_loading(self, data, feed, received):
+        clock = data.get('gameTime') if isinstance(data, dict) else None
+        if (not _finite_number(clock) or data.get('gameMode') != 'KIWI'
+                or _kiwi_evidence(data) is not True
+                or clock != self.frozen or not self.can_use_clock(received)
+                or not feed.refresh_loading(clock, received)):
+            # A changed clock needs a full read on this same tick. Do not
+            # alternate endpoints on an unsupported client or an ambiguous handoff.
+            self.clock_disabled = True
+            return False
+        self.probe_at = received
+        self.next = received + .75
+        return True
+
+    def pause_clock(self, now):
+        # Keep this confirmed draft eligible for full-response pacing after
+        # Retry-After. Starting over in WAITING would lose the draft entry.
+        begin = self.begin
+        self.reset()
+        self.begin, self.first_try = begin, now
+        self.clock_disabled = True
+
+    def skip_waiting_tick(self, now):
+        return (self.seen and self.next is not None and self.probe_at <= now < self.next
+                and _pt_cache.get('phase') in ('GameStart', 'InProgress'))
+
+
 def _run_state(out_path, interval, heartbeat, max_ticks, feed):
     metrics=Metrics('state')
     _pt_cache['request_metrics'] = metrics
     health=LiveFeedHealth(metrics)
     health.read_pause = _ReadPause()
     idle_probe = _IdleLiveProbe()
+    loading_reads = _LoadingReads() if feed is not None else None
 
     def read_live(**options):
         nonlocal resumed_frame
@@ -1862,6 +1980,8 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
             # A skipped read must not count as another HTTP call or lost edge.
             metrics.count('game_api_backoff')
             return None
+        pacing = loading_reads is not None and loading_reads.begin is not None
+        sent = time.monotonic() if pacing else None
         with metrics.span('game_api'):
             raw = fetch(health=health, **options)
             received = time.monotonic()
@@ -1889,6 +2009,8 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
                     resumed_frame = sample, player, received
                 else:
                     feed.update(sample, player, received)
+        if pacing:
+            loading_reads.observed(sample, player is not None, received, sent)
         # Edge-triggered flushes must include the HTTP attempt that caused them.
         return health.observe(sample)
 
@@ -1948,12 +2070,43 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
         last_hero, last_draft = payload.get('heroId'), payload.get('draft')
 
     while True:
+        loop_progress.tick()
         metrics.flush()
         if max_ticks is not None and ticks >= max_ticks:
             return
         ticks += 1
         resumed_frame = None
         now = time.time()
+
+        # Do not publish a fake failure, reset a phase, or replay a stale
+        # frame on a scheduled gap. Progress and journal repair take priority.
+        if (live_last_tick and loading_reads is not None and sm.state == WAITING
+                and not journal.failures and 0 <= now - last_write < heartbeat):
+            probe = time.monotonic()
+            if loading_reads.skip_waiting_tick(probe):
+                metrics.count('loading_frame_reused')
+                time.sleep(interval)
+                continue
+            if (loading_reads.can_use_clock(probe) and not sm._loading_column_conflicts
+                    and not health.interrupted
+                    and not feed.interrupted and not health.read_pause.waiting()):
+                with metrics.span('game_api_clock'):
+                    data = fetch(url=CLOCK_URL, timeout=.25, health=health)
+                if loading_reads.hold_loading(data, feed, time.monotonic()):
+                    metrics.count('loading_clock_only')
+                    time.sleep(interval)
+                    continue
+                if health.read_pause.waiting():
+                    # Do not bypass a 429/503. Withdraw the frame just like
+                    # a failed full read, then let normal recovery take over.
+                    metrics.count('loading_clock_' + (health.error or 'throttled'))
+                    health.error = None  # An optional failure is not a full-feed disconnect.
+                    received = time.monotonic()
+                    loading_reads.pause_clock(received)
+                    feed.update(None, None, received)
+                else:
+                    metrics.count('loading_clock_' + (health.error or 'recheck'))
+                    health.error = None  # The full read owns the health edge.
 
         # Once the game API is live, polling champ select can repeatedly
         # launch PowerShell while the client is unavailable. A missing sample
@@ -2006,6 +2159,9 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
             idle = sm.state in (OFFLINE, CHAMP_SELECT)
             if not idle_probe.due(ph, idle, time.time()):
                 metrics.count('pregame_skipped_game_api')
+            elif (loading_reads is not None and sm.state in (CHAMP_SELECT, LOADING, WAITING)
+                  and loading_reads.wait_before_first(sm.state, last_mode, ph, time.monotonic())):
+                metrics.count('loading_probe_deferred')
             else:
                 quick = idle and ph in (None, 'None')
                 s = read_live(timeout=_IDLE_GAME_TIMEOUT if quick else 1.2)
@@ -2024,6 +2180,8 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
             ph = _pt_cache.get('phase')
         lobby_fields = lobby_display.poll(s is None and cst.key is None and cs is None, ph)
         if cs:
+            if loading_reads is not None:
+                loading_reads.reset()
             idle_probe.last_hint = None
             health.read_pause.clear()
             health.reset()
@@ -2038,6 +2196,7 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
             sm.known_hero = (cs.get('heroId'), cs.get('hero'))
             sm.draft = cs.get('draft')
             sm.loading_roster, next_roster_poll = None, 0.0
+            roster_query = None
             progress(f"选人 -> {cs.get('hero') or 'unknown'} (heroId={cs.get('heroId')})")
             time.sleep(interval)
             continue
@@ -2099,13 +2258,23 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
             else:
                 sm.known_hero = None, None
             sm.draft = _launch_draft(ph) if sm.phase else None
+            # The client's team list identifies membership, never physical
+            # columns. Stop fetching it once it is complete for this draft.
+            query = (sm.known_hero[0], sm.draft, _draft.get('queue_id'),
+                     _pt_cache.get('client_pair'), (_pt_cache.get('pt') or (None,))[0],
+                     bool(_draft.get('launch_veto')))
             if not sm.phase:
                 loading_kiwi = False
                 sm.loading_roster, next_roster_poll = None, 0.0
-            elif now >= next_roster_poll or roster_query != (sm.known_hero[0], sm.draft):
+                roster_query = None
+            elif (query == roster_query and loading_kiwi and sm.loading_roster
+                  and _full_teams([sm.loading_roster.get(side) for side in ('allies', 'enemies')])):
+                metrics.count('loading_roster_reused')
+            elif now >= next_roster_poll or roster_query != query:
                 # Poll independently of disk write success. An unavailable
                 # state file must not trigger extra gameflow requests.
-                roster_query = sm.known_hero[0], sm.draft
+                from copy import deepcopy
+                roster_query = deepcopy(query)
                 # A launch already vetoed by the same draft cannot display a
                 # roster. Skip only the request whose result would be ignored.
                 eligible = (not _draft.get('launch_veto')
@@ -2121,6 +2290,7 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
                 next_roster_poll = now + 2
         else:
             _client_log.launch_at = None
+            roster_query = None
             loading_kiwi = False
             sm.phase = None
             if not checked_live:

@@ -170,11 +170,14 @@ def wait_for_detector(stop):
     """Only a fresh lobby heartbeat may keep an initial, game-free launch cold."""
     if os.name != 'nt' or not managed() or not _game_absent():
         return True
+    from perf_runtime import loop_progress
     signal = OfferSignal(detector=True)
     try:
         deadline = time.monotonic() + 3.
         confirmed = False
         while not os.path.exists(stop):
+            # Only the detector running this lobby wait can attest its own progress.
+            loop_progress.tick()
             if signal.handle is None:
                 return True
             frame = read()
@@ -276,11 +279,25 @@ class Publisher:
             self.recovery += 1
         self.interrupted = False
         self.champion, self.gt, self.level, self.last = champion, gt, level, now
+        self.loading_ok = (level == 1 and not player['isDead'] and player['respawnTimer'] == 0
+                           and 0 < gt < .1 and bool(champion))
         self._write(dict(gameMode='KIWI', liveSession=self.session,
                          liveRecovery=self.recovery,
                          gt=round(gt), lv=level, dead=player['isDead'],
                          resp=round(player['respawnTimer'], 1),
                          rawChampionName=alias, championName=name, spells=_spells(player)), now)
+
+    def refresh_loading(self, clock, received):
+        """Keep detector warm on the same frozen clock, never authorize live advice."""
+        if (not self.session or self.interrupted or not self.loading_ok
+                or clock != self.gt or not 0 <= received - self.last <= MAX_AGE):
+            return False
+        self.last = received
+        self._write(dict(gameMode='KIWI', liveSession=self.session,
+                         liveRecovery=self.recovery, loadingOnly=True,
+                         gt=0, lv=1, dead=False, resp=0,
+                         rawChampionName=self.champion, championName=None, spells=[]), received)
+        return True
 
 
 def detector_state():
@@ -297,7 +314,7 @@ def detector_state():
 
 def advisor_state(session, recovery=None):
     frame = read()
-    if (not session or not frame or frame.get('gameMode') != 'KIWI'
+    if (not session or not frame or frame.get('gameMode') != 'KIWI' or frame.get('loadingOnly')
             or session != frame['liveSession']
             or (recovery is not None and recovery != frame['liveRecovery'])):
         return None

@@ -167,7 +167,8 @@
     </StackPanel>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
      <TextBlock x:Name="ReportLabel" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Foreground="#E2BF78"/>
-     <Button x:Name="CopyReport" Style="{StaticResource Action}" Margin="8,0,14,0" Padding="10,3" FontSize="13" MinHeight="28" Foreground="#E2BF78" Background="#66071019" BorderBrush="#887C643E" Content="复制诊断信息" Visibility="Collapsed"/>
+     <Button x:Name="CopyReport" Style="{StaticResource Action}" Margin="8,0,0,0" Padding="10,3" FontSize="13" MinHeight="28" Foreground="#E2BF78" Background="#66071019" BorderBrush="#887C643E" Content="复制诊断信息"/>
+     <Button x:Name="ExportReport" Style="{StaticResource Action}" Margin="8,0,14,0" Padding="10,3" FontSize="13" MinHeight="28" Foreground="#E2BF78" Background="#66071019" BorderBrush="#887C643E" Content="导出报告"/>
      <Button x:Name="Minimize" Style="{StaticResource Chrome}" ToolTip="最小化至托盘" AutomationProperties.Name="最小化至托盘"><Path Data="M 2,6 L 12,6" Stroke="{Binding Foreground,RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14"/></Button>
      <Button x:Name="Close" Style="{StaticResource CloseChrome}" ToolTip="关闭窗口并收起到托盘" AutomationProperties.Name="关闭窗口并收起到托盘"><Path Data="M 3,3 L 11,11 M 11,3 L 3,11" Stroke="{Binding Foreground,RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="14" Height="14"/></Button>
     </StackPanel>

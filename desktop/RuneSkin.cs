@@ -193,12 +193,98 @@ internal sealed partial class LeagueSkin {
         return new FontFamily(new Uri(folder+Path.DirectorySeparatorChar),"./#Hextech Desktop UI");
     }
     Button Button(string name) { return (Button)View.FindName(name); }
-    // Keep only curated descriptions. Never copy raw exception text, paths, logs,
-    // account names, game data or client connection parameters.
+    // Persist only validated fields in the existing bounded desktop log. Never
+    // restore a message, account, URL, file path or free text from that file.
     sealed class Problem {
-        public string Code, Reason;
+        public string Code, Reason, Header;
         public DateTimeOffset At;
         public string Line { get { return At.ToString("yyyy-MM-dd HH:mm:ss zzz",System.Globalization.CultureInfo.InvariantCulture)+"  "+Code+"  "+Reason; } }
+    }
+    // The log is untrusted, so restore the description from this codebook.
+    static string IssueName(string code) {
+        if(String.IsNullOrEmpty(code) || code.Length>12)return null;
+        int n;
+        if(code[0]=='B' || code[0]=='S') {
+            if(!Int32.TryParse(code.Substring(1),System.Globalization.NumberStyles.AllowLeadingSign,
+                System.Globalization.CultureInfo.InvariantCulture,out n) ||
+                (code[0]+n.ToString(System.Globalization.CultureInfo.InvariantCulture))!=code)return null;
+            return code[0]=='B'?"助手后台启动失败":"助手后台退出";
+        }
+        if(code.Length!=3 || code[1]<'0' || code[1]>'9' || code[2]<'0' || code[2]>'9')return null;
+        n=(code[1]-'0')*10+code[2]-'0';
+        string[] names;
+        switch(code[0]) {
+            case 'J': names=new[]{null,"选卡检测没有响应","推荐计算没有响应","面板没有响应","对局状态没有响应","运行监测暂不可用","推荐结果尚未送达","面板尚未确认绘制"};break;
+            case 'H': names=new[]{"后台未就绪","无法访问后台状态","未收到后台状态","后台状态格式异常","后台状态读取失败","后台状态长时间未刷新","后台状态异常"};break;
+            case 'W': names=new[]{null,"选卡检测进程异常","推荐进程异常","面板进程异常","对局状态进程异常"};break;
+            case 'R': names=new[]{null,"未识别英雄","推荐写入失败","推荐计算超时","推荐结果格式异常","推荐计算失败"};break;
+            case 'L': return code=="L01"?"启动联动核验失败":null;
+            case 'D': names=new[]{null,"本地胜率读取失败","胜率数据同步失败"};break;
+            case 'O': names=new[]{null,"未安装中文识别","中文识别安装权限不足","中文识别下载中断","中文识别安装失败","语言组件下载受限","需要重启 Windows","中文识别检测失败"};break;
+            case 'P': names=new[]{null,"设置保存失败","无法打开语言设置","设置读取失败","个人套路保存失败","卡面设置保存失败","卡面列表读取失败","设置保存冲突"};break;
+            case 'E': names=new[]{"环境检查未完成","环境检查超时","检测文件权限不足","检测文件被占用","启动文件缺失","启动被安全软件阻止","磁盘空间不足","检测结果不完整","环境检查失败","检测程序异常","运行组件加载失败","推荐计算自检失败","绘制自检失败","中文识别自检失败"};break;
+            case 'U': names=new[]{null,"检查更新超时","下载更新超时","安全连接失败","版本校验失败","更新文件被阻止","新版启动失败，已回退","版本检查失败","更新未完成","更新目录权限不足","磁盘空间不足","更新文件被占用","等待更新确认","代理要求登录","GitHub 暂时限流","无法解析 GitHub 地址","版本清单格式错误","无法解析代理地址","下载连接中断"};break;
+            default:return null;
+        }
+        return n<names.Length?names[n]:null;
+    }
+    static string Context(string version,string os,string arch,string level) {
+        return "海斗小抄 "+version+" · Windows "+os+" · "+arch+" · "+(level=="A"?"管理员":"普通权限");
+    }
+    static string StatusNumber(string code,string reason) {
+        if((code=="U07" || code=="U08") && reason!=null) {
+            var m=System.Text.RegularExpressions.Regex.Match(reason,@"\bHTTP ([1-5][0-9]{2})\b");
+            if(m.Success)return m.Groups[1].Value;
+        }
+        return "-";
+    }
+    static string SummaryText(string name,string http) {
+        return http=="-"?name:name+"（HTTP "+http+"）";
+    }
+    void Remember(Problem p,string status) {
+        string arch=Environment.Is64BitProcess?"x64":"x86", level=DesktopAccess.Elevated()?"A":"N";
+        string os=Environment.OSVersion.Version.ToString();
+        p.Header=Context(VersionLabel,os,arch,level);
+        Program.Log("diagnostics "+p.Code+" v1 "+p.At.ToString("o",System.Globalization.CultureInfo.InvariantCulture)
+            +" "+VersionLabel+" "+os+" "+arch+" "+level+" "+status);
+    }
+    static Problem ReadRecord(string line) {
+        if(line.Length>160 || line.Length<64 || line.IndexOf(" diagnostics ",StringComparison.Ordinal)!=19)return null;
+        var fields=line.Split(' ');
+        if(fields.Length!=10 || fields[3]!="v1")return null;
+        string code=fields[2],name=IssueName(code),http=fields[9];
+        DateTimeOffset at;
+        Version version,os;
+        if(name==null || !DateTimeOffset.TryParseExact(fields[4],"o",System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None,out at) ||
+            !Version.TryParse(fields[5],out version) || version.ToString()!=fields[5] ||
+            !Version.TryParse(fields[6],out os) || os.ToString()!=fields[6] ||
+            (fields[7]!="x64" && fields[7]!="x86") || (fields[8]!="A" && fields[8]!="N") ||
+            (http!="-" && StatusNumber(code,"HTTP "+http)!=http))return null;
+        return new Problem {At=at,Code=code,Reason=SummaryText(name,http),Header=Context(fields[5],fields[6],fields[7],fields[8])};
+    }
+    static Problem LastReport(string folder) {
+        foreach(var file in new[]{"desktop.log","desktop.previous.log"}) {
+            try {
+                string path=Path.Combine(folder,file);
+                var info=new FileInfo(path);
+                if(!info.Exists || (info.Attributes&FileAttributes.ReparsePoint)!=0 || info.Length>1048576)continue;
+                Problem record=null;
+                using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+                using(var reader=new StreamReader(stream,System.Text.Encoding.UTF8,false)) {
+                    long end=stream.Length;
+                    if(end>1048576)continue;
+                    string line;
+                    int seen=0;
+                    while((line=reader.ReadLine())!=null) {
+                        if((seen+=line.Length+1)>1048576)break;
+                        if(line.Length>63 && line[20]=='d')record=ReadRecord(line)??record;
+                    }
+                }
+                if(record!=null)return record;
+            } catch(IOException) {} catch(UnauthorizedAccessException) {} catch(System.Security.SecurityException) {}
+        }
+        return null;
     }
     readonly System.Collections.Generic.List<string> problemOrder=new System.Collections.Generic.List<string>();
     readonly System.Collections.Generic.Dictionary<string,Problem> problems=new System.Collections.Generic.Dictionary<string,Problem>();
@@ -207,6 +293,20 @@ internal sealed partial class LeagueSkin {
     void InitReports() {
         copyReset.Tick+=delegate { copyReset.Stop(); RenderReports(); };
         Button("CopyReport").Click+=CopyReport;
+        Button("ExportReport").Click+=ExportReport;
+        RenderReports();
+        if(previous!=null)return;
+        var dispatcher=View.Dispatcher;
+        System.Threading.Tasks.Task.Run(delegate {
+            var saved=LastReport(Program.Output);
+            if(saved!=null && !dispatcher.HasShutdownStarted)
+                dispatcher.BeginInvoke(new Action(delegate { RestoreReport(saved); }));
+        });
+    }
+    void RestoreReport(Problem saved) {
+        if(previous!=null || saved==null)return;
+        previous=saved;
+        RenderReports();
     }
     internal void Report(string area,string code=null,string reason=null) {
         Problem entry;
@@ -216,37 +316,94 @@ internal sealed partial class LeagueSkin {
             problems.Remove(area);
             problemOrder.Remove(area);
         } else {
-            if(found && entry.Code==code && entry.Reason==reason)return;
+            string name=IssueName(code);
+            if(name==null){code="E00";name=IssueName(code);}
+            string status=StatusNumber(code,reason),summary=SummaryText(name,status);
+            if(found && entry.Code==code && entry.Reason==summary)return;
             if(found)problemOrder.Remove(area);
-            problems[area]=new Problem {At=DateTimeOffset.Now, Code=code, Reason=reason};
+            problems[area]=new Problem {At=DateTimeOffset.Now, Code=code, Reason=summary};
             previous=problems[area];
             problemOrder.Add(area);
-            Program.Log("diagnostics "+code);
+            Remember(previous,status);
         }
         copyReset.Stop();
         RenderReports();
     }
     internal string ReportSummary() {
-        if(problems.Count==0 && previous==null)return "";
+        string state=Title.Text;
+        switch(state) {
+            case "待机中": case "等待对局": case "未启用": case "识别中": case "生效中": case "部分可用":
+            case "等待确认": case "匹配中": case "推荐重试中": case "已暂停": case "启动中": case "恢复中":
+            case "检测中": case "安装中": case "停止中": case "服务异常": case "待处理": break;
+            default:state="状态待确认";break;
+        }
         var lines=new System.Collections.Generic.List<string>();
-        lines.Add("海斗小抄 "+VersionLabel+" · Windows "+Environment.OSVersion.Version+" · "+
-            (Environment.Is64BitProcess?"x64":"x86")+" · "+(DesktopAccess.Elevated()?"管理员":"普通权限"));
-        if(problems.Count==0)lines.Add("上次异常（当前未报告） "+previous.Line);
+        string current=Context(VersionLabel,Environment.OSVersion.Version.ToString(),
+            Environment.Is64BitProcess?"x64":"x86",DesktopAccess.Elevated()?"A":"N");
+        lines.Add(current);
+        lines.Add(DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz",System.Globalization.CultureInfo.InvariantCulture)+"  当前状态  "+state);
+        if(problems.Count==0) {
+            lines.Add("当前没有收到异常报告，尚不能确认推荐是否送达。");
+            if(previous!=null) {
+                if(previous.Header!=current)lines.Add("异常发生时  "+previous.Header);
+                lines.Add("上次异常（当前未报告） "+previous.Line);
+            }
+        }
         else foreach(var key in problemOrder)lines.Add(problems[key].Line);
         return String.Join(Environment.NewLine,lines.ToArray());
     }
     void RenderReports() {
         var copy=Button("CopyReport");
+        var export=Button("ExportReport");
         bool active=problems.Count>0;
         Problem p=active?problems[problemOrder[problemOrder.Count-1]]:previous;
-        copy.Visibility=p==null?Visibility.Collapsed:Visibility.Visible;
-        if(p==null)return;
-        copy.Content=active?"复制诊断信息":"复制上次异常";
+        bool historical=!active && p!=null;
+        copy.Content=historical?"复制上次异常":"复制诊断信息";
+        export.Content="导出报告";
         var label=Text("ReportLabel");
         label.Text=active?p.Code+(problems.Count>1?" · 共 "+problems.Count+" 项":""):"";
         label.View.Foreground=Brush("#E2BF78");
-        copy.ToolTip=p.Reason+"\n复制版本、时间、系统、权限和异常说明。不会自动发送。";
-        System.Windows.Automation.AutomationProperties.SetName(copy,p.Code+" "+copy.Content);
+        string when=historical?previous.At.ToString("yyyy-MM-dd HH:mm",System.Globalization.CultureInfo.InvariantCulture)+"  ":"";
+        string heading=p==null?"":when+p.Reason+"\n";
+        copy.ToolTip=heading+"复制当前状态、版本、系统、权限和异常摘要。不会自动发送。";
+        export.ToolTip=heading+"仅保存脱敏摘要至本机，不含账号、路径或原始日志。";
+        System.Windows.Automation.AutomationProperties.SetName(copy,(p==null?"":p.Code+" ")+copy.Content);
+        System.Windows.Automation.AutomationProperties.SetName(export,historical?"导出含上次异常的诊断报告":"导出诊断报告");
+    }
+    static void SaveReport(string path,string text) {
+        if(!String.Equals(Path.GetExtension(path),".txt",StringComparison.OrdinalIgnoreCase))
+            throw new IOException("需要文本文件");
+        using(var stream=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+        using(var writer=new StreamWriter(stream,new System.Text.UTF8Encoding(true)))
+            writer.WriteLine(text);
+    }
+    void ExportReport(object sender,RoutedEventArgs e) {
+        var export=Button("ExportReport");
+        if(!export.IsEnabled)return;
+        string text=ReportSummary();
+        if(text.Length==0)return;
+        export.IsEnabled=false;
+        string message=null;
+        try {
+            var dialog=new Microsoft.Win32.SaveFileDialog {
+                Title="保存脱敏诊断报告", Filter="文本文件 (*.txt)|*.txt", DefaultExt=".txt",
+                FileName="海斗小抄-诊断-"+DateTime.Now.ToString("yyyyMMdd-HHmmss",System.Globalization.CultureInfo.InvariantCulture)+".txt",
+                AddExtension=true,OverwritePrompt=false
+            };
+            if(dialog.ShowDialog()!=true)return;
+            SaveReport(dialog.FileName,text);
+            message="已导出";
+        } catch(UnauthorizedAccessException) { message="请换保存位置"; }
+          catch(IOException) { message="请换文件名或位置"; }
+          catch(Exception ex) { Program.Log("diagnostic export: "+ex.GetType().Name);message="导出失败，请重试"; }
+        finally {
+            export.IsEnabled=true;
+            if(message!=null) {
+                export.Content=message;
+                copyReset.Stop();
+                copyReset.Start();
+            }
+        }
     }
     async void CopyReport(object sender,RoutedEventArgs e) {
         var copy=Button("CopyReport");

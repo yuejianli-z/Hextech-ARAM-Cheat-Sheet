@@ -84,7 +84,7 @@ class RequestSchedule(unittest.TestCase):
     def test_no_game_api_in_direct_lobby_queue_readycheck(self):
         for phase in gs._PREGAME:
             calls,_ = compare(gs,phase)
-            self.assertEqual(calls,{'gameflow-phase':25})
+            self.assertEqual(calls,{'gameflow-phase':13 if phase == 'Lobby' else 25})
 
     def test_same_queue_may_change_mode_on_next_tick(self):
         def flow(mode):
