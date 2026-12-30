@@ -2175,7 +2175,7 @@ def main():
                 if sh.mode and sh.mode!='playbook-tab':
                     sh.hide()
                 visit = guide.book.visit if scene == 'book' else tab_visit
-                if guide.show(p, scene, policy.state, settings.shift_paging, key_state,visit=visit,interactive=focused and scene!='tab',
+                if guide.show(p, scene, policy.state, settings.shift_paging, key_state,visit=visit,interactive=focused,
                               tab_active=lambda: foreground()==target[0] and (
                                   key_state(0x09) & 0x8000 or (not held_tab and scoreboard_visible(sh.choice_capture,target[1])))):
                     sh.mode='playbook-tab'

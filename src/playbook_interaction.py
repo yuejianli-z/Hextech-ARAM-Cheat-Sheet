@@ -66,9 +66,5 @@ class GuideInput:
         count = len(guide.progress.routes)
         if (tab and tab_switch and count > 1 and not modified and 0x10 not in down and
                 not was_down and len(down & arrows) == 1):
-            progress = guide.progress
-            base = progress.main if progress.main is not None else guide.route
-            target = (base + (1 if 0x27 in down else -1)) % count
-            progress.select(target, 'lock' if progress.policy == 'lock' else 'follow')
-            guide._sync_choice()
+            guide.step_tab_route(1 if 0x27 in down else -1)
         return not tab and (self.pinned or self.held)

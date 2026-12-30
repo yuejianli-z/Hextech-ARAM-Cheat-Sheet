@@ -1,4 +1,4 @@
-"""Tab 38 candidate. Paint only, with the existing Progress and game_playbook API."""
+"""Scoreboard guide. Only the two painted route arrows have mouse targets."""
 from functools import lru_cache
 from math import ceil
 import re
@@ -410,7 +410,11 @@ def _slots(values, *, runes=False):
     return result if any(slot['id'] or slot['name'] for slot in result) else []
 
 
-def _render(progress,r,paint,*,show_credit=False,credit_color=ui.CREDIT_NAME):
+def tab_route_available(route):
+    return _valid(route) and bool(_display_text(route.get('title'),18))
+
+
+def _render(progress,r,paint,*,show_credit=False,credit_color=ui.CREDIT_NAME,arrows=None):
     image=_background(paint)
     draw=ImageDraw.Draw(image)
     metal,inner=_PAINT[paint][-2:]
@@ -444,10 +448,12 @@ def _render(progress,r,paint,*,show_credit=False,credit_color=ui.CREDIT_NAME):
         _text(draw,760,title_y,title,ts,'#e6d2a0',True)
         if byline:
             ui.draw_credit(draw, (_p(760),_p(112)), byline, _font(13), credit_color)
-        if sum(_valid(v) for v in progress.routes)>1:
-            for side in (-1,1):
+        if sum(tab_route_available(v) for v in progress.routes)>1:
+            for side,action in ((-1,'tab-prev'),(1,'tab-next')):
                 x=760+side*151
                 _line(draw,[(x-side*4,title_y-8),(x+side*4,title_y),(x-side*4,title_y+8)],'#cdbe91')
+                if arrows is not None:
+                    arrows[action]=(x,title_y)
     fs=(0,21,17,16,16)[count]
     for i,a in enumerate(core):
         # Only long labels in a four-rune row can reach the raised heading.
@@ -466,7 +472,7 @@ def _render(progress,r,paint,*,show_credit=False,credit_color=ui.CREDIT_NAME):
 
 
 def render_tab_banner(progress,index,width,limit,columns,scale,paint='gold'):
-    """Return a passive RGBA overlay and an empty game_playbook hit map."""
+    """Return the pixels and arrow targets in final panel-local coordinates."""
     from game_playbook import _Buttons
     def empty():
         return Image.new('RGBA',(width,limit))
@@ -476,7 +482,8 @@ def render_tab_banner(progress,index,width,limit,columns,scale,paint='gold'):
         route=progress.route(index)
         if not _valid(route):
             return empty(),_Buttons()
-        image=_render(progress,route,paint if paint in _PAINT else 'gold',show_credit=True)
+        arrows={}
+        image=_render(progress,route,paint if paint in _PAINT else 'gold',show_credit=True,arrows=arrows)
     except (ValueError,KeyError,TypeError,AttributeError):
         return empty(),_Buttons()
     z=min(width/_VISIBLE_W,limit/_H,scale)
@@ -501,4 +508,13 @@ def render_tab_banner(progress,index,width,limit,columns,scale,paint='gold'):
         blank.alpha_composite(visible,((width-size[0])//2,top))
     # The resampling halo around the raised portrait must not reach the timers.
     blank.paste((0,0,0,0), (round(width*.44),0,round(width*.56),round(45*z)))
-    return blank,_Buttons()
+    # Apply the same crop, rounded resize and vertical offset as the bitmap.
+    # A narrow window can be width-limited even on a tall display.
+    spots=_Buttons()
+    sx,sy=size[0]/_VISIBLE_W,size[1]/_H
+    dx,dy=max(8,round(13*sx)),max(10,round(15*sy))
+    for action,(x,y) in arrows.items():
+        cx=(width-size[0])//2+round((x-inset/2)*sx)
+        cy=top+round(y*sy)
+        spots[action]=(cx-dx,cy-dy,cx+dx,cy+dy)
+    return blank,spots
