@@ -1,10 +1,10 @@
 # Hextech ARAM Cheat Sheet · 海斗小抄
 
-A Windows companion for **League of Legends ARAM: Mayhem on the Chinese servers**. Pick a build in champion select, spot its core Augments and check what to buy next. Switch builds mid-game and both the Augment hints and the shopping list change with you.
+An in-game overlay for **ARAM: Mayhem** in League of Legends. Compare Augment win rates and tier rankings for your champion directly on the cards. Open the shop to see the item order for your build.
 
 **[Download for Windows x64](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [User guide](docs/guide.en.md) · [Release notes](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases) · [Report an issue](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues) · [简体中文](README.md)
 
-The app uses Simplified Chinese. Download the versioned `.exe` under **Assets**, run it and approve the Windows administrator prompt. Install Simplified Chinese OCR in Windows and set League to **Borderless**.
+**The current release supports the Simplified Chinese client on Chinese servers.** Download the versioned `.exe` under **Assets**, run it and approve the Windows administrator prompt. Install Simplified Chinese OCR in Windows and set League to **Borderless**.
 
 ## Why do the arrow and the beam point to different cards?
 

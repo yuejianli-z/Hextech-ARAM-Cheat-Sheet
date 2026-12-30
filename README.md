@@ -1,10 +1,10 @@
 # 海斗小抄
 
-《英雄联盟》国服海克斯大乱斗助手。**选人时挑一套打法，选卡和出装提示就跟着这套打法走。**
+《英雄联盟》海克斯大乱斗助手。选卡时，卡面显示当前英雄的符文胜率和同档排名。打开商店，右侧列出所选套路的出装顺序。
 
 **[下载 Windows 64 位版](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [使用说明](docs/guide.md) · [更新记录](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases) · [反馈问题](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues) · [English](README.en.md)
 
-在 **Assets** 下载带版本号的 `.exe`，双击运行并确认管理员授权。选卡识别需要 Windows 简体中文 OCR，游戏请设为**无边框**。
+**当前版本适用于国服简体中文客户端。** 在 **Assets** 下载带版本号的 `.exe`，双击运行并确认管理员授权。选卡识别需要 Windows 简体中文 OCR，游戏请设为**无边框**。
 
 ## 选卡时，箭头和光束怎么看？
 
