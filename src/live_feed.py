@@ -19,17 +19,6 @@ _BLOCKED = {'gameMode': None}
 _LOBBY = {'gameMode': None, 'lobbyIdle': True}
 
 
-def champion_alias(value, *, raw=False):
-    """Extract a lookup key only. Session identity keeps the original string."""
-    if not isinstance(value, str):
-        return ''
-    if value[:10].lower() == 'character_':
-        match = re.fullmatch(r'Character_([a-z0-9]+)_Name', value, re.ASCII | re.I)
-        return match[1] if match else ''
-    # Legacy raw keys include game_character_displayname_Smolder.
-    return value.rsplit('_', 1)[-1] if raw else value
-
-
 class LiveFeedHealth:
     """Separate loopback and shared feed counters. No exception text or player fields."""
     def __init__(self, metrics, source='game_api'):

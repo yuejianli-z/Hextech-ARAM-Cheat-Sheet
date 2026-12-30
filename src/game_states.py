@@ -32,7 +32,7 @@ import urllib.parse
 import urllib.request
 from perf_runtime import loop_progress, Metrics
 from event_journal import EventJournal, progress
-from live_feed import LiveFeedHealth, champion_alias  # Preserve the standalone API.
+from live_feed import LiveFeedHealth  # Preserve the standalone API.
 from league_draft_log import DraftLog, KIWI_QUEUE_IDS, custom_game_flag, ordinary_aram
 
 URL = 'https://127.0.0.1:2999/liveclientdata/allgamedata'
@@ -1212,7 +1212,8 @@ def _champion_key(me):
     `game_character_displayname_Smolder`；用后者做英文键，再用中文名反查兜底。
     """
     _refresh_champions()
-    en = champion_alias((me or {}).get('rawChampionName'), raw=True)
+    raw = (me or {}).get('rawChampionName')
+    en = raw.split('_')[-1] if isinstance(raw, str) else ''
     if en in CHAMPS:
         return en, CHAMPS[en]['zh'], CHAMPS[en]['id']
     def alias(value):
@@ -1222,7 +1223,9 @@ def _champion_key(me):
         if len(matches)==1:
             key,meta=matches[0]
             return key,meta['zh'],meta['id']
-    cn = champion_alias((me or {}).get('championName'))
+    cn = (me or {}).get('championName')
+    if not isinstance(cn, str):
+        cn = ''
     if cn in CHAMPS:                       # 英文客户端
         return cn, CHAMPS[cn]['zh'], CHAMPS[cn]['id']
     if cn:

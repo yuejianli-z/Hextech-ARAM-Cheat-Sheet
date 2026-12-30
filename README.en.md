@@ -40,7 +40,7 @@ The numbers update when you reroll. That 59.6% only counts games where Draven st
 
 ## Builds and items
 
-Hold **Tab** to see your current build. Click the arrows beside the build name or press **← / →** to switch builds. The shop follows your selection even after you release **Tab**. The Augments above the scoreboard are suggestions. Check the game itself for the ones you’ve picked.
+Hold **Tab** and use **← / →** to switch builds. Release **Tab** to hide the panel. The strip above the scoreboard ignores mouse clicks. The shop updates to match. The Augments above the scoreboard are suggestions. Check the game itself for the ones you’ve picked.
 
 ![Build above the scoreboard with Augments on the left and items and tips on the right](docs/images/scoreboard.jpg)
 

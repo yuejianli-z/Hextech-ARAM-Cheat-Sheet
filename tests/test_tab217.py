@@ -119,7 +119,6 @@ class TabLifecycle(unittest.TestCase):
     def test_held_tab_uses_no_captures_and_close_hides(self):
         self.env['key_state'].return_value = 0x8000
         self.tick()
-        self.assertTrue(self.env['guide'].show.call_args.kwargs['interactive'])
         self.capture.grab.assert_not_called()
         self.env['key_state'].return_value = 0
         self.frame.fill(0)

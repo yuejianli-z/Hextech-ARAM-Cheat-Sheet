@@ -59,13 +59,13 @@ def _hero_lookup(heroes):
 
 def hero_from_live(live, heroes, *, indexed=False):
     """从 2999 的 allgamedata 找到本人英雄的 id; 找不到返回 (None, None)。
-    先用 rawChampionName 的英文别名对 heroes[].alias, 再用本地化名称查表。"""
+    先用 rawChampionName 末段 (英文别名) 对 heroes[].alias, 再用中文名对 heroes[].name。"""
     try:
         me_id = live['activePlayer']['riotId']
         me = next(p for p in live['allPlayers'] if p.get('riotId') == me_id)
     except (KeyError, StopIteration, TypeError):
         return None, None
-    alias = live_feed.champion_alias(me.get('rawChampionName'), raw=True).lower()
+    alias = (me.get('rawChampionName') or '').split('_')[-1].lower()
     aliases, names = heroes if indexed else _hero_lookup(heroes)
     name = me.get('championName')
     match = aliases.get(alias) or names.get(name)
@@ -73,9 +73,8 @@ def hero_from_live(live, heroes, *, indexed=False):
         return match
     # Some live frames supply only the English display name. Like the
     # state reader, accept punctuation in e.g. Kai'Sa when the key is Kaisa.
-    display = live_feed.champion_alias(name)
-    if display and display.isascii():
-        key = ''.join(ch for ch in display.lower() if ch.isalnum())
+    if isinstance(name, str) and name.isascii():
+        key = ''.join(ch for ch in name.lower() if ch.isalnum())
         if key in aliases:
             return aliases[key]
     return None, name

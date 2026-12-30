@@ -8,14 +8,14 @@
 
 The interface and card recognition target Simplified Chinese. The Chinese menu labels below match the app. In these menus, 符文 refers to the Augments offered during the match.
 
-1. **Download and run** the versioned EXE under Assets, such as `HextechAssistant-0.2.41.exe`. The first launch unpacks its runtimes, assets and offline database. You do not need to install Python or Node.js separately. You can compare the file's SHA-256 with `SHA256SUMS.txt` from the same release.
+1. **Download and run** the versioned EXE under Assets, such as `HextechAssistant-0.2.40.exe`. The first launch unpacks its runtimes, assets and offline database. You do not need to install Python or Node.js separately. You can compare the file's SHA-256 with `SHA256SUMS.txt` from the same release.
 2. **Check OCR.** In 运行状态 (Status), check that Chinese OCR is ready and the win rate data is loaded. If OCR is missing, open 启动与诊断 → 中文识别 and click 安装 Windows 中文识别. Follow the Windows prompts. Installation may require internet access and system approval.
 3. **Use Borderless mode.** In a match, go to **Esc → Video → Window Mode → Borderless → Confirm**. This lets the overlay appear above the game. The app reads this setting and leaves changes to you.
 4. **Choose how the app starts and exits.** Both options under 启动与诊断 → 游戏联动 are on by default for a new installation. You can change either independently. Updates keep your preferences.
 
 ### Administrator access at launch
 
-0.2.41 needs administrator access to run recommendations. When a signed-in administrator starts the app manually or through League, Windows may ask for confirmation. If you cancel, the app stops this launch and shows AUTH-1223. It will not repeatedly prompt during the same attempt.
+0.2.40 needs administrator access to run recommendations. When a signed-in administrator starts the app manually or through League, Windows may ask for confirmation. If you cancel, the app stops this launch and shows AUTH-1223. It will not repeatedly prompt during the same attempt.
 
 If you see AUTH-01, use a local administrator account. Windows can ask again on a later start. Opening an already running app from the tray does not start a second copy.
 
@@ -27,7 +27,7 @@ If a security tool blocks the file, keep it quarantined. Record the version, det
 Open PowerShell in the download folder. Adjust the filename if needed.
 
 ```powershell
-Get-FileHash -LiteralPath .\HextechAssistant-0.2.41.exe -Algorithm SHA256
+Get-FileHash -LiteralPath .\HextechAssistant-0.2.40.exe -Algorithm SHA256
 ```
 
 Compare the entire hash for the same file and release. If it differs, do not run the file. Download it again from the release page.
@@ -44,7 +44,7 @@ During champion select, the app first asks the League client for the mode, team 
 
 ### Tab, shop and playbook
 
-- **Scoreboard.** Hold **Tab** to view your current build. If several builds are available, click the arrows beside the name or press **← / →** to switch. Augment picks and the shop follow your selection even after you release **Tab**. Clicks elsewhere on the strip go through to the game.
+- **Scoreboard.** Hold **Tab** to view a recommended build for your champion and release it to hide the strip. Press **← / →** to switch builds. The shop follows your selection. The strip does not accept clicks.
 - **Shop.** The right column follows the current build’s purchase order. Check marks reflect your inventory in the game API. Sold items no longer count, and check marks may be missing if the app cannot read your inventory. Press **Shift + ← / →** in the shop or during Augment selection to switch builds.
 - **Playbook.** Hold `~` to open it and release the key to hide it. Click the round icon on the right to pin it. Press **Esc** to close it.
 
@@ -82,7 +82,7 @@ In 助手设置 → 符文选卡, preview card layouts, choose full, static or n
 - **Start with an Augment.** In 数据库 → 符文, search by name, mechanic or effect. See which champions often finish games with it and how those games turn out.
 - **Make a build.** On a champion page choose 复制 (Copy) or ＋ 新建 (New). Edit core picks, alternatives, items and strategy. Choose 存为草稿 (Save draft) or 保存并上场 (Save and enable). You can set a default for the champion. Personal builds stay on this PC, with up to four active per champion.
 
-Version 0.2.41 includes China server patch 16.24, data batch 28, through 18 December 2026 at 01:00 Beijing time (UTC+8). It covers **173 champions and 238 Augments**. There are 216 champion-specific guide entries across 104 champions, plus one statistical fallback for every champion, for **389 entries**. The 69 champions without authored guides still have a fallback.
+Version 0.2.40 includes China server patch 16.24, data batch 28, through 18 December 2026 at 01:00 Beijing time (UTC+8). It covers **173 champions and 238 Augments**. There are 216 champion-specific guide entries across 104 champions, plus one statistical fallback for every champion, for **389 entries**. The 69 champions without authored guides still have a fallback.
 
 The database keeps the complete list. In a match, up to five builds appear. Guides and enabled personal builds share the first four slots. The final slot is reserved for 高胜率组合, a fallback based on individual Augment and item statistics. **There is no measured win rate for the build as a whole.**
 
@@ -102,9 +102,9 @@ The database keeps the complete list. In a match, up to five builds appear. Guid
 
 ## Updates and troubleshooting
 
-**Upgrading from 0.1.94.** Click 下载新版 0.2.41 in the lower left or use the notification to open GitHub. Download the new EXE from Assets on the [release page](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) and save any pending edits. Run the new EXE and check that the version in the lower left reads 0.2.41. You can leave the old app open and skip uninstalling it. If you see a message that the old app is still running, quit it from the system tray and reopen the new EXE.
+**Upgrading from 0.1.94.** Click 下载新版 0.2.40 in the lower left or use the notification to open GitHub. Download the new EXE from Assets on the [release page](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) and save any pending edits. Run the new EXE and check that the version in the lower left reads 0.2.40. You can leave the old app open and skip uninstalling it. If you see a message that the old app is still running, quit it from the system tray and reopen the new EXE.
 
-**How does 0.2.41 update?** Starting the installed app manually or through League triggers one version check. Restoring it from the tray does not. The lower left shows progress and offers a manual check. A notification also appears for new versions. Save or cancel pending edits first. The app waits for data sync and checks the downloaded file before restarting. Recommendations may briefly disappear if the app restarts during a match. Windows may ask you to confirm.
+**How does 0.2.40 update?** Starting the installed app manually or through League triggers one version check. Restoring it from the tray does not. The lower left shows progress and offers a manual check. A notification also appears for new versions. Save or cancel pending edits first. The app waits for data sync and checks the downloaded file before restarting. Recommendations may briefly disappear if the app restarts during a match. Windows may ask you to confirm.
 
 **What if a download fails?** Starting with 0.2.38, the updater retries temporary transfer failures up to two times and can resume a partial download during the same attempt if the server supports it. A checksum mismatch aborts installation. Your current version stays installed. When upgrading from an earlier version, the installed updater handles the download. If it fails, get the new EXE from [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) and run it without uninstalling first.
 
