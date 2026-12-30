@@ -1,10 +1,14 @@
 # Hextech ARAM Cheat Sheet · 海斗小抄
 
-I made this in-game guide for ARAM: Mayhem to look and feel like part of the League of Legends interface.
+Hextech ARAM Cheat Sheet is a League of Legends companion for ARAM: Mayhem. It shows Augment stats, build combinations and item recommendations in an overlay styled to match the game.
 
 **[Download for Windows x64](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [User guide](docs/guide.en.md) · [Release notes](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases) · [Report an issue](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues) · [简体中文](README.md)
 
-The current release works with the Simplified Chinese client on Chinese servers. It uses Simplified Chinese OCR for Windows to read the cards. Set League to Borderless mode. [First-time setup](docs/guide.en.md#before-your-first-game)
+This release supports the Simplified Chinese client on Chinese servers. Under **Assets**, download the versioned `.exe`, run it and approve the Windows administrator prompt. You can skip the source archives.
+
+Press **Esc → Video → Window Mode → Borderless** in game. If Windows is missing Simplified Chinese OCR, open 启动与诊断 → 中文识别 and click 安装 Windows 中文识别. [First-time setup](docs/guide.en.md#before-your-first-game)
+
+[Champion select](#champion-select) · [Augment stats](#choosing-an-augment) · [Builds and items](#builds-and-items) · [Custom builds](#database-and-custom-builds) · [Settings and help](#settings-and-help)
 
 ## Champion select
 
@@ -12,9 +16,9 @@ The numbers below each champion’s name are their win rate and rank on Chinese 
 
 ![Win rates and ranks under Kennen, Singed and Jax](docs/images/initial.png)
 
-Pick Draven and you can browse his builds on the right. Open Work from Home to see which Augments to look for, what to take if you miss them and which items to buy first.
+Pick Draven and you can browse his builds on the right. Click the Work from Home build to see which Augments to look for, what to take if you miss them and which items to buy first.
 
-Bench ranks sit below the portraits. Your team’s stats are on the left. If there’s no room for that panel, you’ll see just the ranks beside your teammates’ portraits.
+Bench ranks sit below the portraits. Your team’s stats are on the left. If there’s no room for that panel, you’ll see just the ranks beside your teammates’ portraits. To keep ranks there, select 队友楼层 under 助手设置 → 选人与加载 → 队友信息.
 
 ![Draven in champion select with bench rankings, team stats and the Work from Home build](docs/images/champ-select.jpg)
 
@@ -32,11 +36,11 @@ Draw Your Sword gets the arrow because it has the highest win rate of the three 
 
 The beam on Jeweled Gauntlet means it’s a core pick for this build. If a core pick also has the outright highest win rate of the three, the card gets an extra flash.
 
-The numbers update when you reroll. That 59.6% only counts games where Draven still had Draw Your Sword at the end. [Reading the numbers](docs/guide.en.md#reading-the-numbers) · [How ties work](docs/guide.en.md#augment-highlights)
+The numbers update when you reroll. That 59.6% only counts games where Draven still had Draw Your Sword at the end. The two differences compare that win rate with other eligible Augments in the same tier on Draven and with other champions holding Draw Your Sword. One point equals one percentage point. [Reading the numbers](docs/guide.en.md#reading-the-numbers) · [How ties work](docs/guide.en.md#augment-highlights)
 
 ## Builds and items
 
-Hold **Tab** and use **← / →** to switch builds. The shop updates to match. The Augments above the scoreboard are suggestions. Check the game itself for the ones you’ve picked.
+Hold **Tab** and use **← / →** to switch builds. Release **Tab** to hide the panel. The strip above the scoreboard ignores mouse clicks. The shop updates to match. The Augments above the scoreboard are suggestions. Check the game itself for the ones you’ve picked.
 
 ![Build above the scoreboard with Augments on the left and items and tips on the right](docs/images/scoreboard.jpg)
 
@@ -48,15 +52,28 @@ Hold `~` to compare Draven’s four builds in the playbook. Release to hide it, 
 
 ![Four builds for Draven in the playbook with Augment win rates and items](docs/images/playbook.png)
 
-## Desktop app
+## Settings and help
 
-By default, the app starts with League and checks for updates. The home screen shows the current game phase and five setup checks. If something goes wrong, click 复制诊断信息 (Copy diagnostics) at the top right and paste the details into your report.
+Click 查看详情 next to 运行检查 on the home screen to expand the five environment checks. If all five pass but recommendations are missing, check the service status and error code above them.
 
 ![Home screen with game phase, setup checks and the Copy diagnostics button at the top right](docs/images/desktop-home-0.2.40.png)
 
-You can browse the database without starting League. Search for Draven to see which Augments work well on him, or look up Jeweled Gauntlet to see which champions do well with it.
+| Task | Where to go |
+| --- | --- |
+| Card layout and effects | Open 助手设置 → 符文选卡 to preview layouts, change effects and adjust sounds. |
+| Overlay settings | Use 助手设置 → 选人与加载 for champion select and loading, or 局内显示 for the scoreboard and shop. |
+| Pause recommendations | Under 运行状态, check 暂停识别与推荐. Uncheck it to resume. |
+| Start or close with League | Open 启动与诊断 → 游戏联动 to set each option separately. To refresh detection, start League and click 重新检测. |
+| Updates | The app checks at startup. Click 检查程序更新 at the bottom left to check again or retry. [Update help](docs/guide.en.md#updates-and-troubleshooting) |
+| Resource usage | 启动与诊断 → 性能监测 shows CPU and memory for the assistant only. |
+| Report a problem | Click 复制诊断信息 (Copy diagnostics) or 导出报告 (Export report) at the top right. After recovery, use 复制上次异常. Review the details before sharing them in [Issues](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues). |
+| Quit | Closing the window sends it to the tray. Right-click the tray icon and choose 退出助手 to quit. [Uninstall](docs/guide.en.md#uninstall) |
 
-To change a couple of items in a build, click 复制 (Copy). To write your own, click ＋ 新建 (New) and add your Augments, items and notes. Choose 保存并上场 (Save and enable) to use it in your next game.
+## Database and custom builds
+
+Browse 数据库 (Database) without starting League. Use 英雄 for champions and 符文 for Augments. Search for Draven to see which Augments work well on him, or look up Jeweled Gauntlet to see which champions do well with it.
+
+To change a couple of items in a build, click 复制 (Copy). To write your own, click ＋ 新建 (New) and add your Augments, items and notes. Click 存为草稿 to keep a draft or 保存并上场 to enable the build in game. Custom builds stay on this PC. [Defaults and limits](docs/guide.en.md#find-a-guide-or-make-your-own)
 
 ![Desktop database with Augment filters on the left and Draven’s builds on the right](docs/images/desktop-library-0.2.26.png)
 
@@ -68,6 +85,6 @@ Chinese server statistics come from [czgreat/aramhex-data](https://github.com/cz
 
 [@百香里_](https://space.bilibili.com/147521399) put together 高胜率组合 using individual Augment and item stats. The full build has no measured win rate of its own.
 
-[Troubleshooting](docs/guide.en.md#updates-and-troubleshooting) · [Uninstall](docs/guide.en.md#uninstall) · [Privacy (Chinese)](docs/privacy.md) · [License](LICENSE) · [Third-party notices](THIRD_PARTY.md) · [Build from source](BUILD.md) · [Data updates](cloud/README.md)
+[Troubleshooting](docs/guide.en.md#updates-and-troubleshooting) · [Privacy (Chinese)](docs/privacy.md) · [License](LICENSE) · [Third-party notices](THIRD_PARTY.md) · [Build from source](BUILD.md) · [Data updates](cloud/README.md)
 
 Free for personal use only. Please share the project link and do not redistribute the installer. This independent fan project has no affiliation with or endorsement from Riot Games or Tencent Games. Third-party tools carry account risk.
