@@ -1,30 +1,30 @@
 # Hextech ARAM Cheat Sheet · 海斗小抄
 
-Hextech ARAM Cheat Sheet brings **Augment stats, build synergies and item recommendations** to ARAM: Mayhem with an overlay that looks and feels native to League of Legends.
+Hextech ARAM Cheat Sheet is an ARAM: Mayhem overlay that matches the League of Legends interface and shows Augment win rates and item builds for your champion.
 
 **[Download for Windows x64](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [User guide](docs/guide.en.md) · [Release notes](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases) · [Report an issue](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues) · [简体中文](README.md)
 
 Simplified Chinese client on Chinese servers · Simplified Chinese OCR for Windows · Borderless mode · [First-time setup](docs/guide.en.md#before-your-first-game)
 
-## Compare your first three champions
+## Initial champion choices
 
 Compare win rates and ranks on Chinese servers right below each champion’s name.
 
 ![Win rates and ranks under Kennen, Singed and Jax](docs/images/initial.png)
 
-## Pick a build in champion select
+## Champion select
 
 Check the bench rankings at the top and your team’s stats on the left. Browse builds on the right to compare core Augments, alternatives and item order. If the left panel won’t fit, ranks move next to the champion portraits.
 
 ![Draven in champion select with bench rankings, team stats and the Work from Home build](docs/images/champ-select.jpg)
 
-## Scout both teams on the loading screen
+## Loading screen
 
 Look at the bottom left of each champion card for their win rate and rank.
 
 ![Win rates and ranks for all ten champions on the loading screen](docs/images/loading.jpg)
 
-## Weigh win rates against build synergy
+## Augment selection
 
 The top bar shows your build’s core Augments and alternatives. Look above each Augment’s name for its rank within that tier for your champion. The bottom of the card shows its win rate and comparisons across Augments and champions. The stats refresh when you reroll.
 
@@ -36,13 +36,13 @@ The top bar shows your build’s core Augments and alternatives. Look above each
 
 Win rates count games where the champion still held the Augment at the end. [How rankings, differences and ties work](docs/guide.en.md#augment-highlights)
 
-## Switch builds on the scoreboard
+## Scoreboard
 
 Hold **Tab** to see suggested Augments, items and gameplay tips above the scoreboard. Press **← / →** to switch builds and update the shop recommendations. Check the game itself for the Augments you’ve already picked.
 
 ![Build above the scoreboard with Augments on the left and items and tips on the right](docs/images/scoreboard.jpg)
 
-## See what to buy next
+## Shop
 
 The list on the right of the shop shows items in purchase order and checks off the ones you own. Press **Shift + ← / →** to switch builds in the shop or while choosing Augments.
 
