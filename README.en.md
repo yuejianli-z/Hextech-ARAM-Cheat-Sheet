@@ -1,65 +1,76 @@
 # Hextech ARAM Cheat Sheet · 海斗小抄
 
-An in-game overlay for **ARAM: Mayhem** in League of Legends. Compare Augment win rates and tier rankings for your champion directly on the cards. Open the shop to see the item order for your build.
+Hextech ARAM Cheat Sheet brings **Augment stats, build synergies and item recommendations** to ARAM: Mayhem with an overlay that looks and feels native to League of Legends.
 
 **[Download for Windows x64](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest)** · [User guide](docs/guide.en.md) · [Release notes](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases) · [Report an issue](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/issues) · [简体中文](README.md)
 
-**The current release supports the Simplified Chinese client on Chinese servers.** Download the versioned `.exe` under **Assets**, run it and approve the Windows administrator prompt. Install Simplified Chinese OCR in Windows and set League to **Borderless**.
+Simplified Chinese client on Chinese servers · Simplified Chinese OCR for Windows · Borderless mode · [First-time setup](docs/guide.en.md#before-your-first-game)
 
-## Why do the arrow and the beam point to different cards?
+## Compare your first three champions
 
-- **The arrow** marks Draw Your Sword. Of these three Augments, it has the highest win rate for Draven.
-- **The beam** marks Jeweled Gauntlet, a core Augment for the Work from Home build.
+Compare win rates and ranks on Chinese servers right below each champion’s name.
 
-A card that meets both conditions gets an extra flash. The app reads the card names again after a reroll.
+![Win rates and ranks under Kennen, Singed and Jax](docs/images/initial.png)
 
-![Draven’s Augment choices with an arrow on Draw Your Sword and a beam on Jeweled Gauntlet](docs/images/augments.jpg)
+## Pick a build in champion select
+
+Check the bench rankings at the top and your team’s stats on the left. Browse builds on the right to compare core Augments, alternatives and item order. If the left panel won’t fit, ranks move next to the champion portraits.
+
+![Draven in champion select with bench rankings, team stats and the Work from Home build](docs/images/champ-select.jpg)
+
+## Scout both teams on the loading screen
+
+Look at the bottom left of each champion card for their win rate and rank.
+
+![Win rates and ranks for all ten champions on the loading screen](docs/images/loading.jpg)
+
+## Weigh win rates against build synergy
+
+The top bar shows your build’s core Augments and alternatives. Look above each Augment’s name for its rank within that tier for your champion. The bottom of the card shows its win rate and comparisons across Augments and champions. The stats refresh when you reroll.
+
+![Draven’s choices with an arrow on Draw Your Sword and a beam on Jeweled Gauntlet](docs/images/augments.jpg)
+
+- **Arrow** — Draw Your Sword has the highest win rate of the three at **59.6%**.
+- **Beam** — Jeweled Gauntlet is a core Augment for Draven’s Work from Home build.
+- **Extra flash** — A core Augment also has the outright highest win rate.
 
 Win rates count games where the champion still held the Augment at the end. [How rankings, differences and ties work](docs/guide.en.md#augment-highlights)
 
-## From champion select to the shop
+## Switch builds on the scoreboard
 
-| Screen | What you can do |
-| --- | --- |
-| Champion select | Compare champion win rates and ranks on the Chinese servers. Choose a build on the right. If the left panel won’t fit, team ranks move into the roster. |
-| Loading screen | Check win rates and ranks for all ten champions. |
-| Scoreboard | Hold **Tab** to see your build and press **← / →** to switch. The strip shows suggestions. Check the game for the Augments you already picked. |
-| Augment selection and shop | Press **Shift + ← / →** to switch builds. The shop lists items in purchase order and checks off the ones you own. |
-| Playbook | Hold `~` for gameplay tips. Release to hide, or click the round icon on the right to pin it. Press **Esc** to close. |
+Hold **Tab** to see suggested Augments, items and gameplay tips above the scoreboard. Press **← / →** to switch builds and update the shop recommendations. Check the game itself for the Augments you’ve already picked.
 
-**Browse outside a match.** In 数据库 (Database), look up Augments by champion or find champions by Augment. Copy a build, edit its Augments and items, then click 保存并上场 (Save and use in game).
+![Build above the scoreboard with Augments on the left and items and tips on the right](docs/images/scoreboard.jpg)
 
-<details>
-<summary>Champion select, loading screen, scoreboard, shop and playbook screenshots</summary>
+## See what to buy next
 
-![Win rates and ranks for your three initial choices](docs/images/initial.png)
-![Draven’s builds in champion select](docs/images/champ-select.jpg)
-![Ranks for all ten champions on the loading screen](docs/images/loading.jpg)
-![Current build above the scoreboard](docs/images/scoreboard.jpg)
-<img src="docs/images/shop.jpg" width="410" alt="Shopping list with check marks for items you own">
+The list on the right of the shop shows items in purchase order and checks off the ones you own. Press **Shift + ← / →** to switch builds in the shop or while choosing Augments.
 
-![Playbook with Augments, items and gameplay tips](docs/images/playbook.png)
+<img src="docs/images/shop.jpg" width="410" alt="Recommended item order with green check marks for items you own">
 
-</details>
+## Playbook
 
-<details>
-<summary>Home screen and desktop database screenshots (earlier interface)</summary>
+Hold `~` to compare Augments, items and gameplay tips across builds. Release to hide the playbook, or click the round icon on the right to pin it. Press **Esc** to close.
 
-![Game phase and setup checks on the home screen](docs/images/desktop-home-0.2.26.png)
-![Draven’s Augment statistics, builds and item order in the database](docs/images/desktop-library-0.2.26.png)
+![Four builds for Draven in the playbook with Augment win rates and items](docs/images/playbook.png)
 
-</details>
+## Desktop app
 
-<details>
-<summary>Guide authors and data credits</summary>
+By default, the app launches with the League client and checks for updates. The home screen shows the current game phase and five setup checks. To report a problem, click 复制诊断信息 (Copy diagnostics) at the top right.
 
-Click an author’s name to watch the original video. Three Draven guides come from [乱斗螃蟹](https://www.bilibili.com/video/BV1etxh61EEP/), [大汉只是个外号](https://www.bilibili.com/video/BV1ngWq6eEcp/) and [海斗小助手](https://www.bilibili.com/video/BV1aJxi6xEfD/).
+![Home screen with game phase, setup checks and the Copy diagnostics button at the top right](docs/images/desktop-home-0.2.40.png)
+
+## Database and custom builds
+
+Outside a match, look up Augments by champion or find champions by Augment. On a champion’s page, choose 复制 (Copy) or ＋ 新建 (New), edit the Augments, items and notes, then click 保存并上场 (Save and use in game).
+
+![Desktop database with Augment filters on the left and Draven’s builds on the right](docs/images/desktop-library-0.2.26.png)
+
+## Guides and data credits
+
+Click an author’s name to watch the original video. Draven’s Work from Home build comes from [乱斗螃蟹](https://www.bilibili.com/video/BV1etxh61EEP/), 弹跳蜜蜂流 from [大汉只是个外号](https://www.bilibili.com/video/BV1ngWq6eEcp/) and 大腕爆杀流 from [海斗小助手](https://www.bilibili.com/video/BV1aJxi6xEfD/).
 
 Chinese server statistics come from [czgreat/aramhex-data](https://github.com/czgreat/aramhex-data) under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The app groups the data by champion and tier and computes ranks and differences. [@百香里_](https://space.bilibili.com/147521399) compiled 高胜率组合 from individual Augment and item statistics. The full build has no measured win rate of its own.
-
-</details>
-
-The app checks for updates at startup. To report a problem, use 复制诊断信息 (Copy diagnostics) at the top right of the main window.
 
 [Troubleshooting](docs/guide.en.md#updates-and-troubleshooting) · [Uninstall](docs/guide.en.md#uninstall) · [Privacy (Chinese)](docs/privacy.md) · [License](LICENSE) · [Third-party notices](THIRD_PARTY.md) · [Build from source](BUILD.md) · [Data updates](cloud/README.md)
 
