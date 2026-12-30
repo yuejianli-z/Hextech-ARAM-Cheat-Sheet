@@ -32,7 +32,7 @@ import urllib.parse
 import urllib.request
 from perf_runtime import loop_progress, Metrics
 from event_journal import EventJournal, progress
-from live_feed import LiveFeedHealth  # Preserve the standalone API.
+from live_feed import LiveFeedHealth, champion_id, champion_index, resolve_champion
 from league_draft_log import DraftLog, KIWI_QUEUE_IDS, custom_game_flag, ordinary_aram
 
 URL = 'https://127.0.0.1:2999/liveclientdata/allgamedata'
@@ -1205,38 +1205,102 @@ def _local_player(raw):
     return match
 
 
-def _champion_key(me):
-    """把玩家身上的英雄字段解析成 (英文键, 中文名, id)。
+_indexed_champs = _index = _aliases = None
 
-    客户端本地化时 championName 是「斯莫德」这种中文，rawChampionName 才是
-    `game_character_displayname_Smolder`；用后者做英文键，再用中文名反查兜底。
-    """
+
+def _champion_table():
+    global _indexed_champs, _index, _aliases
     _refresh_champions()
-    raw = (me or {}).get('rawChampionName')
-    en = raw.split('_')[-1] if isinstance(raw, str) else ''
-    if en in CHAMPS:
-        return en, CHAMPS[en]['zh'], CHAMPS[en]['id']
-    def alias(value):
-        return re.sub(r'[^a-z0-9]', '', value.casefold())
-    if en:
-        matches=[(key,value) for key,value in CHAMPS.items() if alias(key)==alias(en)]
-        if len(matches)==1:
-            key,meta=matches[0]
-            return key,meta['zh'],meta['id']
-    cn = (me or {}).get('championName')
-    if not isinstance(cn, str):
-        cn = ''
-    if cn in CHAMPS:                       # 英文客户端
-        return cn, CHAMPS[cn]['zh'], CHAMPS[cn]['id']
-    if cn:
-        matches=[(key,value) for key,value in CHAMPS.items() if alias(key)==alias(cn)]
-        if len(matches)==1:
-            key,meta=matches[0]
-            return key,meta['zh'],meta['id']
-    if cn in ZH2ID:                        # 中文客户端、且没给 rawChampionName
-        return None, ZH2ID[cn]['zh'], ZH2ID[cn]['id']
-    return (en or cn or None), None, None
+    # Snapshot updates replace CHAMPS atomically. Keep only the current index.
+    if CHAMPS is not _indexed_champs:
+        _index = champion_index(dict(id=row['id'], name=row['zh'], alias=key)
+                                for key, row in CHAMPS.items())
+        _aliases = {row['id']: key for key, row in CHAMPS.items()}
+        _indexed_champs = CHAMPS
+    return _index
 
+
+def _champion_key(me):
+    """Resolve only the supplied player's fields. No local ID fallback for teammates."""
+    index = _champion_table()
+    match = resolve_champion(me or {}, index)
+    if match:
+        cid, name = match
+        return _aliases.get(cid), name, cid
+    return None, None, None
+
+
+def _launch_champion(sm, confirmed):
+    """Take the last validated local slot, never a hover, lobby log or stale draft."""
+    draft = _draft.get('data')
+    direct = sm.state == CHAMP_SELECT and _pt_cache.get('phase') in ('GameStart', 'InProgress')
+    if not direct and (sm.phase not in (LOADING, WAITING) or sm.draft is not draft):
+        return None
+    if (not draft or _draft.get('launch_veto') or draft.get('initialSelectionPending')
+            or draft.get('kiwiConfirmed') is False
+            or not (confirmed or draft.get('kiwiConfirmed') is True)):
+        return None
+    cid = champion_id(draft.get('selfChampionId'))
+    own = [p.get('championId') for p in draft.get('team', ()) if p.get('isSelf') is True]
+    if not cid or own != [cid] or cid != sm.known_hero[0] or cid != (sm.draft or {}).get('selfChampionId'):
+        return None
+    roster = sm.loading_roster
+    if roster and cid not in roster.get('allies', ()):
+        return None
+    return cid
+
+
+class _MatchChampion:
+    """One validated hero per live owner. No wall-clock or cross-match persistence."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.cid = self.pending = self.owner = self.clock = self.level = self.last = None
+
+    def sample(self, packet, player, sm, launching, confirmed, now, metrics):
+        if packet is None:
+            return None  # No frame published during an interruption.
+        game = packet.get('gameData', {})
+        if game.get('gameMode') != 'KIWI' or live_mode(packet) != 'KIWI':
+            self.reset()
+            return _sample_from_match(packet, player)
+        clock = game['gameTime']
+        if self.last is not None and (clock < self.clock - 8 or not 0 <= now - self.last <= 2.5):
+            self.reset()
+        if launching:
+            # The state loop retires the draft after its first live packet.
+            # That packet can be missing the player list. Don't publish the
+            # handoff until a unique local row actually exists.
+            self.pending = _launch_champion(sm, confirmed)
+        if self.pending:
+            self.last, self.clock = now, clock
+        if player is None or type(player.get('level')) is not int:
+            return _sample_from_match(packet, player)
+        owner = _riot_identity(player) or player.get('summonerName')
+        if self.cid and (owner != self.owner or player['level'] < self.level):
+            self.reset()
+        self.owner, self.clock, self.level, self.last = owner, clock, player['level'], now
+        index = _champion_table()
+        current = champion_id(player.get('championId'))
+        if current in index.by_id:
+            cid, source = current, 'live'
+        elif self.cid in index.by_id:
+            cid, source = self.cid, 'cached'
+        elif self.pending in index.by_id:
+            cid, source = self.pending, 'launch'
+        else:
+            cid, source = None, 'names'
+        self.pending = None
+        # Use the number directly. No name parsing or player copy on a cache hit.
+        match = index.by_id.get(cid) or resolve_champion(player, index)
+        hero = (_aliases.get(match[0]), match[1], match[0]) if match else (None, None, None)
+        sample = _sample_from_match(packet, player, hero=hero, mode=game['gameMode'])
+        resolved = sample.get('heroId')
+        if resolved and resolved != self.cid:
+            metrics.count('live_champion_' + source)
+        self.cid = resolved
+        return sample
 
 
 def _inventory_ids(me):
@@ -1271,24 +1335,29 @@ def _held_coverage(active, me):
                         % ('{}' if fr_empty else 'non-empty(常规符文, 非海克斯)', 'null' if pr is None else 'set')}
 
 
-def _loading_roster(players, me, *, own_first=False):
+def _loading_roster(players, me, *, own_first=False, local_id=None):
     own_team = me.get('team')
     if own_team not in ('ORDER', 'CHAOS'):
         return None
     teams = {'allies': [], 'enemies': []}
+    owner = _riot_identity(me)
     for player in players:
         team = player.get('team')
         if team in ('ORDER', 'CHAOS'):
             side = 'allies' if team == own_team else 'enemies'
             if len(teams[side]) < 5:
-                teams[side].append(_champion_key(player)[2])
+                # The matched row can be a copy with missing fields filled.
+                same = (player is me or (owner and owner == _riot_identity(player))
+                        or (not owner and me.get('summonerName')
+                            and me.get('summonerName') == player.get('summonerName')))
+                teams[side].append(local_id if local_id and same else _champion_key(player)[2])
     # Live Client groups the physical loading rows by ORDER (top) and CHAOS
     # (bottom). Keep that order separate from the sidebars' local-player sides.
     # LCU's gameflow roster exposes membership before the cards have a column order.
     columns = {side: row for side, row in teams.items() if len(row) == 5}
     if own_first and 'allies' in columns:
         allies = columns['allies']
-        loading_first = _champion_key(me)[2]
+        loading_first = local_id or _champion_key(me)[2]
         # Give the local hero a stable position in the event's input row,
         # even when the API moves that entry into gameplay order. In KIWI
         # this is only a canonical order: the loading HUD reads the native
@@ -1348,12 +1417,12 @@ def sample_of(raw):
 
     身份：只用 activePlayer 的 riotId / (riotIdGameName#riotIdTagLine) / summonerName
     去 allPlayers 里严格比对；**匹配不到就是 unknown，绝不拿 allPlayers[0] 冒充本人**。
-    英雄：activePlayer 不带 championName，所以取本人那条的 rawChampionName 解析。
+    英雄：优先使用本人已知编号，缺失时同时匹配本地化名称和资源键。
     """
     return _sample_from_match(*_matched_packet(raw))
 
 
-def _sample_from_match(raw, me):
+def _sample_from_match(raw, me, *, hero=None, mode=None):
     if raw is None:
         return None
     active = raw.get('activePlayer') or {}
@@ -1362,8 +1431,9 @@ def _sample_from_match(raw, me):
     me = me or {}
 
     game = raw.get('gameData') or {}
-    mode = live_mode(raw)
-    champ_en, champ_zh, champ_id = _champion_key(me)
+    if mode is None:
+        mode = live_mode(raw)
+    champ_en, champ_zh, champ_id = _champion_key(me) if hero is None else hero
     level = me.get('level') or active.get('level')
     is_dead = me.get('isDead')
     if is_dead is None:
@@ -1384,7 +1454,7 @@ def _sample_from_match(raw, me):
         'heldCoverage': _held_coverage(active, me),
     }
     if isinstance(sample['t'], (int, float)) and 0 <= sample['t'] < 1:
-        roster = _loading_roster(players, me, own_first=sample['gameMode'] == 'KIWI')
+        roster = _loading_roster(players, me, own_first=sample['gameMode'] == 'KIWI', local_id=champ_id)
         if roster:
             sample['loadingRoster'] = roster
     return sample
@@ -1534,6 +1604,12 @@ def champ_select_payload(now=None):
     if previous == 'Lobby' and previous_log in (None, 'Lobby'):
         gap = .75  # Quiet lobby only. Queue, ready check and draft stay fast.
     phase = lcu_phase(min_gap=gap)
+    # Quiet lobby polls can reuse the phase across the one-second process
+    # snapshot deadline. Refresh only the local snapshot when due, also
+    # covering slow replies. A changed client may invalidate this phase.
+    if phase in _PREGAME and _pt_cache.get('lookup_pool') is not None:
+        _lcu_client_presence(time.time())
+        phase = _pt_cache['phase']
     source = 'lcu-champ-select'
     _pt_cache['log_phase'] = None
     _pt_cache.pop('retry_on_draft', None)
@@ -1596,11 +1672,9 @@ def champ_select_payload(now=None):
     cid = (d or {}).get('selfChampionId')
     cname = None
     if cid is not None:
-        _refresh_champions()
-        for _meta in CHAMPS.values():
-            if _meta.get('id') == cid:
-                cname = _meta.get('zh')
-                break
+        entry = _champion_table().by_id.get(champion_id(cid))
+        if entry:
+            cname = entry[1]
     ps = {'state': CHAMP_SELECT, 't': None, 'wall': round(now if now is not None else time.time(), 3),
           'hero': cname, 'heroId': cid, 'level': None, 'respawn': None,
           'source': source}
@@ -1971,6 +2045,7 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
     health=LiveFeedHealth(metrics)
     health.read_pause = _ReadPause()
     idle_probe = _IdleLiveProbe()
+    champion = _MatchChampion()
     loading_reads = _LoadingReads() if feed is not None else None
 
     def read_live(**options):
@@ -1989,7 +2064,8 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
                 sample = sample_of(raw)
             else:
                 packet, player = _matched_packet(raw)
-                sample = _sample_from_match(packet, player)
+                sample = champion.sample(packet, player, sm, not checked_live and cst.key is None,
+                                         loading_kiwi, received, metrics)
                 if not sample or sample['gameMode'] != 'KIWI':
                     player = None
                 elif player is None:
@@ -2093,6 +2169,8 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
                 with metrics.span('game_api_clock'):
                     data = fetch(url=CLOCK_URL, timeout=.25, health=health)
                 if loading_reads.hold_loading(data, feed, time.monotonic()):
+                    # A clock-only tick refreshes the validated live session too.
+                    champion.last = loading_reads.probe_at
                     metrics.count('loading_clock_only')
                     time.sleep(interval)
                     continue
@@ -2180,6 +2258,7 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
             ph = _pt_cache.get('phase')
         lobby_fields = lobby_display.poll(s is None and cst.key is None and cs is None, ph)
         if cs:
+            champion.reset()
             if loading_reads is not None:
                 loading_reads.reset()
             idle_probe.last_hint = None
@@ -2232,6 +2311,8 @@ def _run_state(out_path, interval, heartbeat, max_ticks, feed):
         elif s is None:
             lobby_phase = ph or _pt_cache.get('log_phase')
             confirmed_lobby = lobby_phase in _PREGAME or lobby_phase in ('EndOfGame', 'PreEndOfGame', 'WaitingForStats')
+            if confirmed_lobby or ph in _DRAFT_CLEAR or ph in ('ChampSelect', 'GameStart'):
+                champion.reset()
             if confirmed_lobby:
                 if _pt_cache.get('game_process') is False:
                     health.read_pause.clear()

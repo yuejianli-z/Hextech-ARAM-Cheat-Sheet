@@ -2,6 +2,7 @@
 Windows page alive. Readers briefly map it, copy a validated frame, then close.
 There is no persistent file, endpoint, or queue of old samples to replay.
 """
+from collections import namedtuple
 import json
 import mmap
 import os
@@ -17,6 +18,61 @@ MAX_AGE = 1.25
 _HEADER = struct.Struct('<II')
 _BLOCKED = {'gameMode': None}
 _LOBBY = {'gameMode': None, 'lobbyIdle': True}
+
+
+def champion_id(value):
+    """Only a championId field is numeric evidence. Reject bool, floats and skin IDs."""
+    return value if type(value) is int and 0 < value < 2**31 else None
+
+
+def _label(value):
+    if not isinstance(value, str):
+        return ''
+    value = value.strip()
+    if '_' in value:
+        # Either live field can contain a resource key. Never take an
+        # arbitrary suffix or treat an unknown resource path as a hero.
+        match = re.fullmatch(r'(?:Character_([a-z0-9]+)_Name|game_(?:character_displayname_)?([a-z0-9]+))',
+                             value, re.ASCII | re.I)
+        if not match:
+            return ''
+        value = match[1] or match[2]
+    if value.isascii():
+        return re.sub(r"[ .'-]", '', value.lower())
+    return value.replace('·', '').replace('•', '')
+
+
+ChampionIndex = namedtuple('ChampionIndex', 'labels by_id')
+
+
+def champion_index(heroes):
+    """Compact immutable-by-convention lookups shared by the reader and advisor."""
+    from champion_titles import champion_title
+    labels, by_id = {}, {}
+    for hero in heroes:
+        cid = champion_id(hero.get('id'))
+        name, alias = hero.get('name'), hero.get('alias')
+        if not cid or not isinstance(name, str) or not name:
+            continue
+        pair = by_id.setdefault(cid, (cid, name))
+        for text in (name, alias, hero.get('title'), champion_title(cid, '')):
+            label = _label(text)
+            if label and labels.setdefault(label, pair) != pair:
+                labels[label] = None  # Never choose by table order on a collision.
+    return ChampionIndex(labels, by_id)
+
+
+def resolve_champion(player, index):
+    """Return a known (id, display name) or None, never guess between different heroes."""
+    labels, by_id = index
+    direct = by_id.get(champion_id(player.get('championId')))
+    if direct:
+        return direct
+    raw = labels.get(_label(player.get('rawChampionName')))
+    display = labels.get(_label(player.get('championName')))
+    if raw and display and raw != display:
+        return None
+    return raw or display
 
 
 class LiveFeedHealth:
@@ -266,7 +322,8 @@ class Publisher:
             return
         alias = player.get('rawChampionName')
         name = player.get('championName')
-        champion = alias or name
+        cid = champion_id(sample.get('heroId'))
+        champion = f'id:{cid}' if cid else alias or name
         now = time.monotonic() if received is None else received
         gt, level = sample['t'], player['level']
         if (not self.session or champion != self.champion or gt < self.gt - 8
@@ -285,7 +342,8 @@ class Publisher:
                          liveRecovery=self.recovery,
                          gt=round(gt), lv=level, dead=player['isDead'],
                          resp=round(player['respawnTimer'], 1),
-                         rawChampionName=alias, championName=name, spells=_spells(player)), now)
+                         championId=cid, rawChampionName=alias, championName=name,
+                         spells=_spells(player)), now)
 
     def refresh_loading(self, clock, received):
         """Keep detector warm on the same frozen clock, never authorize live advice."""
@@ -306,8 +364,11 @@ def detector_state():
         return {'gameMode': None}  # Keep the idle marker private to the startup gate.
     if not frame or frame.get('gameMode') != 'KIWI':
         return frame
-    champion = frame.pop('rawChampionName') or frame.get('championName')
-    del frame['championName'], frame['spells']
+    raw = frame.pop('rawChampionName', None)
+    cid = champion_id(frame.get('championId'))
+    name = frame.pop('championName', None)
+    champion = f'id:{cid}' if cid else raw or name
+    del frame['spells']
     frame['champion'] = champion
     return frame
 
@@ -318,9 +379,11 @@ def advisor_state(session, recovery=None):
             or session != frame['liveSession']
             or (recovery is not None and recovery != frame['liveRecovery'])):
         return None
-    # Compatibility adapter for hero_from_live and held.js, with no real ID.
-    player = dict(riotId='local', championName=frame['championName'],
-                  rawChampionName=frame['rawChampionName'],
+    # Share the resolved champion number, never the player's account identity.
+    player = dict(riotId='local', championName=frame.get('championName'),
+                  rawChampionName=frame.get('rawChampionName'),
                   summonerSpells={str(i): {'rawDisplayName': name}
                                   for i, name in enumerate(frame['spells'])})
+    if cid := champion_id(frame.get('championId')):
+        player['championId'] = cid
     return dict(activePlayer={'riotId':'local'}, allPlayers=[player])

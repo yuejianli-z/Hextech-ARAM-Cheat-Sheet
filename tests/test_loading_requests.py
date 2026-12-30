@@ -8,13 +8,15 @@ import game_states as gs
 def replay(*, module=gs, ready=10., active=20., duration=25., absent=3.,
            no_player=False, no_roster=False, missing=False, swap=False,
            reconnect=False, late=False, lost=False, deny=False, no_disk=False,
-           lag=0., mode='KIWI', loading_level=3, clock_reply=None):
+           lag=0., mode='KIWI', loading_level=3, clock_reply=None,
+           hide_local_name=False, empty_first=False):
     clock=SimpleNamespace(t=0.)
     clock.time=clock.monotonic=lambda:clock.t
     def sleep(dt): clock.t=round(clock.t+dt,5)
     clock.sleep=sleep
     calls=[];flows=[];outputs=[];frames=[];polls=[];clocks=[]
     draft=dict(selfChampionId=1,kiwiConfirmed=True,team=[dict(championId=i) for i in range(1,6)])
+    draft['team'][0]['isSelf'] = True
     def client(now):
         polls.append(now)
         phase='InProgress'
@@ -47,6 +49,9 @@ def replay(*, module=gs, ready=10., active=20., duration=25., absent=3.,
         players=[dict(riotId=str(i),level=loading_level if t<active else 3,isDead=False,respawnTimer=0,
                     rawChampionName='game_character_displayname_C'+str(i),
                     team='ORDER' if i<6 else 'CHAOS') for i in (1,3,2,5,4,10,9,8,7,6)]
+        if hide_local_name:
+            players[0].pop('rawChampionName')
+        if empty_first and t==next(v for v in calls if v>=ready):players.clear()
         if missing and t==next(v for v in calls if v>=ready):players.pop()
         return dict(gameData=dict(gameMode=mode,gameTime=0 if no_player else
                                       (.027 if t<active else t-active+1.1)),
@@ -72,6 +77,26 @@ def replay(*, module=gs, ready=10., active=20., duration=25., absent=3.,
     return SimpleNamespace(calls=calls,flows=flows,rows=outputs,frames=frames,polls=polls,clocks=clocks)
 
 class LoadingRequests(unittest.TestCase):
+    def test_local_id_survives_empty_first_frame_then_clock_only_loading(self):
+        for empty in (False, True):
+            with self.subTest(empty=empty):
+                control = replay(loading_level=1, empty_first=empty)
+                run = replay(loading_level=1, empty_first=empty, hide_local_name=True)
+                self.assertEqual((run.calls,run.flows,run.clocks), (control.calls,control.flows,control.clocks))
+                self.assertTrue(run.clocks)
+                live = [row for t,row in run.rows if row.get('t') is not None]
+                self.assertEqual(live[-1]['state'], 'in_game')
+                if empty:
+                    self.assertIsNone(live[0].get('heroId'))
+                self.assertTrue(all(row['heroId']==1 for row in live[int(empty):]))
+                roster = next(row['loadingRoster'] for row in live if (row.get('loadingRoster') or {}).get('cardRows'))
+                self.assertEqual(roster['cardRows'][0], [1,3,2,5,4])
+
+    def test_no_launch_id_for_unconfirmed_or_vetoed_hand_off(self):
+        run = replay(deny=True, hide_local_name=True)
+        self.assertEqual(run.rows[-1][1]['state'], 'in_game')
+        self.assertIsNone(run.rows[-1][1]['heroId'])
+
     def test_one_membership_and_real_columns(self):
         r=replay()
         self.assertEqual(r.flows,[.4])

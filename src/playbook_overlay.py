@@ -9,7 +9,7 @@ from choice_square_light import DEFAULT_STYLE
 from game_playbook import match_offer, offer_rune_ids, render, route_count, _champion_routes
 from pick_banner import PICK_BOTTOM, PICK_GAP, render_pick_banner
 from pick_sparkle import PickSparkle
-from tab_banner import render_tab_banner, tab_banner_area
+from tab_banner import render_tab_banner, tab_banner_area, tab_route_available
 from route_progress import Progress, abbreviated, SWAPS, primary_rune_id
 from shop_dock import render_dock
 from playbook_interaction import BOOK_KEY, GuideInput
@@ -357,7 +357,7 @@ class PlaybookHUD:
         current_revision = revision(), personal_revision(hero)
         if self.identity!=key or current_revision != self._route_revision:
             previous = self.progress if self.identity == key else None
-            self.hide()
+            self.hide(commit_tab=False)
             self._tab_frame = None
             self._ambient_visit = self._ambient_samples = None
             self.identity=key
@@ -409,6 +409,26 @@ class PlaybookHUD:
         self._sync_choice()
         self.drawer = None
 
+    def step_tab_route(self, direction):
+        """Mouse and keyboard share the same selection, including a locked build."""
+        routes = self.progress.routes
+        base = self.progress.main if self.progress.main is not None else self.route
+        for distance in range(1, len(routes)):
+            target = (base + direction * distance) % len(routes)
+            if tab_route_available(routes[target]):
+                self._select_route(target)
+                return
+
+    def _take_tab_actions(self):
+        # Never interpret a stale pick/shop/manual action as a scoreboard click.
+        actions = self.panel.take_actions()
+        if not actions or not self._tab_frame:
+            return
+        _, (_, arrows) = self._tab_frame
+        for action in actions:
+            if action in arrows and action in ('tab-prev', 'tab-next'):
+                self.step_tab_route(1 if action == 'tab-next' else -1)
+
     def _take_book_actions(self):
         """Commit tab clicks in order, even if close was in the same message batch."""
         controls = []
@@ -428,7 +448,7 @@ class PlaybookHUD:
     def invalidate_tab(self):
         self._tab_frame = None
         if self.context and self.context[1] == 'tab':
-            self.hide()
+            self.hide(commit_tab=False)
 
     def apply_settings(self, settings):
         self.settings = settings
@@ -501,16 +521,19 @@ class PlaybookHUD:
         self.next_probe=now+(.032 if anchor else .22)
         return self.shop_anchor is not None
 
-    def hide(self):
+    def hide(self, *, commit_tab=True):
         self._pick_sparks = None
         if self.identity is None:
             self._ambient_visit = self._ambient_samples = None
         if self.panel and self.panel.desired:
-            # Releasing ~ or opening Tab can hide the manual before its next
-            # show(). The native panel discards queued clicks when hidden.
-            if (self.context and self.context[:2] == (self.identity, 'book')
+            # A completed click and key release can arrive in the same tick.
+            # Hiding the native panel clears its action queue.
+            if (self.context and self.context[0] == self.identity
                     and self.context[-1] and self.panel.visible and not self.panel.disabled):
-                self._take_book_actions()
+                if self.context[1] == 'book':
+                    self._take_book_actions()
+                elif self.context[1] == 'tab' and commit_tab and self.settings.tab_strip_enabled:
+                    self._take_tab_actions()
             self.panel.hide()
         self.context = self.signature = None
         self._shown_source = None
@@ -602,8 +625,6 @@ class PlaybookHUD:
                 or (scene == 'shop' and not self.settings.shop_panel_enabled)):
             self.hide()
             return False
-        if scene=='tab':
-            interactive=False
         if self.panel and self.panel.disabled:
             return False
         hero = state.get('heroId')
@@ -645,7 +666,7 @@ class PlaybookHUD:
                 self.route = self.followed
             self.route_visit = route_visit
         if self.context != context:
-            self.hide()
+            self.hide(commit_tab=interactive)
             self.context = context
             if scene == 'book':
                 self.expanded = True
@@ -653,7 +674,10 @@ class PlaybookHUD:
         visible = bool(panel and panel.visible and not panel.disabled)
         clicks = []
         if visible and interactive:
-            clicks = self._take_book_actions() if scene == 'book' else panel.take_actions()
+            if scene == 'tab':
+                self._take_tab_actions()
+            else:
+                clicks = self._take_book_actions() if scene == 'book' else panel.take_actions()
         saved_visit, hidden = self.dismissed.get(scene,(None,set()))
         if saved_visit != visit_key:
             hidden = set()
@@ -687,7 +711,7 @@ class PlaybookHUD:
         insight_patch=None
         if scene=='book' and progress.insights and state.get('gameMode')=='KIWI':
             insight_patch=build_patch(state.get('gameBuild') or (state.get('headliner') or {}).get('gameBuild'))
-        step = self.keys.poll(scene != 'book' and interactive and visible and shortcuts and count > 1, key_state)
+        step = self.keys.poll(scene in ('pick','shop') and interactive and visible and shortcuts and count > 1, key_state)
         for action in clicks + ([step] if step else []):
             if action in ('prev', 'next'):
                 if scene == 'book':
@@ -728,9 +752,6 @@ class PlaybookHUD:
                 self._sync_choice()
                 self.route=progress.main if progress.main is not None else 0
                 self.drawer=None
-            elif scene=='tab' and action.startswith('held-'):
-                progress.mark(int(action[5:]))
-                self._sync_choice()
             elif (action=='swap' and scene=='shop' and SWAPS.keys()<=progress.held
                   and progress.routes[self.route]['id']=='draven-home-office'
                   and progress.routes[self.route].get('swaps') is None):

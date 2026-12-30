@@ -159,13 +159,123 @@ class Advice207(unittest.TestCase):
             self.assertEqual(tokens, [tokens[0], tokens[0], None, tokens[0]])
             self.assertRegex(tokens[0], '^[a-f0-9]{32}$')
 
-    def test_alias_precedence_and_first_source_match(self):
+    def test_ambiguous_alias_or_name_cannot_identify_the_hero(self):
         heroes = [dict(id=1, name='乙', alias='Beta'), dict(id=2, name='甲', alias='Alpha'),
-                  dict(id=3, name='乙', alias='alpha')]
+                  dict(id=3, name='乙', alias='alpha'), dict(id=1, name='乙', alias='Beta')]
         index = live_advisor._hero_lookup(heroes)
-        for alias, name, result in [('game_aLpHa','乙',(2,'甲')), ('','乙',(1,'乙')),
-                                    (None,'丙',(None,'丙')), ('',None,(None,None))]:
-            row = dict(riotId='local', rawChampionName=alias, championName=name)
-            data = dict(activePlayer={'riotId':'local'}, allPlayers=[row])
-            self.assertEqual(live_advisor.hero_from_live(data, heroes), result)
-            self.assertEqual(live_advisor.hero_from_live(data, index, indexed=True), result)
+        # Catalog order cannot disambiguate two IDs that share the same key.
+        for alias, name in [('game_aLpHa', '乙'), ('game_aLpHa', None), ('', '乙')]:
+            with self.subTest(alias=alias, name=name):
+                data = self._live(rawChampionName=alias, championName=name)
+                self.assertIsNone(live_advisor.hero_from_live(data, heroes)[0])
+                self.assertIsNone(live_advisor.hero_from_live(data, index, indexed=True)[0])
+        # Repeated rows for the same ID are still a unique match.
+        for alias, name, result in [('game_bEtA', None, (1, '乙')), ('', '甲', (2, '甲')),
+                                    (None, '丙', (None, '丙')), ('', None, (None, None))]:
+            with self.subTest(alias=alias, name=name):
+                data = self._live(rawChampionName=alias, championName=name)
+                self.assertEqual(live_advisor.hero_from_live(data, heroes), result)
+                self.assertEqual(live_advisor.hero_from_live(data, index, indexed=True), result)
+
+    @staticmethod
+    def _live(**fields):
+        other = dict(riotId='other', championId=1, championName='安妮')
+        return dict(activePlayer={'riotId': 'local'}, allPlayers=[other, dict(riotId='local', **fields)])
+
+    def test_known_local_champion_id_wins_even_when_names_disagree_or_are_absent(self):
+        index = live_advisor._bundled_hero_index()
+        for names in ({}, dict(rawChampionName='Character_Annie_Name', championName='阿狸'),
+                      dict(rawChampionName='game_Annie', championName='安妮')):
+            with self.subTest(names=names):
+                live = self._live(championId=147, **names)
+                self.assertEqual(live_advisor.hero_from_live(live, index, indexed=True), (147, '萨勒芬妮'))
+                live['activePlayer']['riotId'] = 'missing'
+                self.assertEqual(live_advisor.hero_from_live(live, index, indexed=True), (None, None))
+
+    def test_invalid_or_unknown_champion_id_needs_independent_name_evidence(self):
+        index = live_advisor._bundled_hero_index()
+        # True and 1.0 compare equal to Annie's integer ID in Python.
+        for value in (None, True, False, 0, -1, 1.0, '1', [], {}, 999999):
+            with self.subTest(championId=value):
+                live = self._live(championId=value)
+                self.assertIsNone(live_advisor.hero_from_live(live, index, indexed=True)[0])
+                live = self._live(championId=value, championName='萨勒芬妮')
+                self.assertEqual(live_advisor.hero_from_live(live, index, indexed=True), (147, '萨勒芬妮'))
+
+    def test_either_name_field_accepts_bundled_keys_names_and_titles(self):
+        index = live_advisor._bundled_hero_index()
+        for field in ('rawChampionName', 'championName'):
+            for value in ('Character_Kaisa_Name', 'game_character_displayname_Kaisa',
+                          'Kaisa', "Kai'Sa", '卡莎', '虚空之女'):
+                with self.subTest(field=field, value=value):
+                    live = self._live(**{field: value})
+                    self.assertEqual(live_advisor.hero_from_live(live, index, indexed=True), (145, '卡莎'))
+
+    def test_character_name_key_resolves_only_known_local_heroes(self):
+        import game_states as states
+        index = live_advisor._bundled_hero_index()
+        key = 'Character_Seraphine_Name'
+        other = dict(riotId='other', rawChampionName='Character_Annie_Name')
+        with patch.object(states, '_refresh_champions'):
+            # With no trusted ID, contradictory names must not select either champion.
+            for raw, name, expected in (
+                    (key, '安妮', None), (key, '萨勒芬妮', 147),
+                    (None, key, 147), (key.lower(), None, 147),
+                    ('game_character_displayname_Seraphine', None, 147),
+                    ('Character_NotAHero_Name', None, None),
+                    ('Character_Unknown_Name_Seraphine', None, None),
+                    ('Character_Seraphine_Name_extra', None, None)):
+                local = dict(riotId='local', rawChampionName=raw, championName=name)
+                live = dict(activePlayer={'riotId':'local'}, allPlayers=[other, local],
+                            gameData=dict(gameMode='KIWI', gameTime=90))
+                with self.subTest(raw=raw, name=name):
+                    self.assertEqual(states.sample_of(live)['heroId'], expected)
+                    self.assertEqual(live_advisor.hero_from_live(live, index, indexed=True)[0], expected)
+            live['activePlayer']['riotId'] = 'missing'
+            self.assertIsNone(states.sample_of(live)['heroId'])
+            self.assertEqual(live_advisor.hero_from_live(live, index, indexed=True), (None, None))
+
+    def test_character_name_reaches_managed_offer_without_changing_session_key(self):
+        key = 'Character_Seraphine_Name'
+        frame = dict(gameMode='KIWI', liveSession='one', liveRecovery=0,
+                     rawChampionName=key, championName=None, spells=[])
+        worker = Mock()
+        worker.query.return_value = {'candidates': []}
+        with patch.object(live_feed, 'managed', return_value=True), \
+                patch.object(live_feed, 'read', side_effect=frame.copy):
+            self.assertEqual(live_feed.detector_state()['champion'], key)
+            advise = live_advisor.make_advise_fn(worker, require_offers=True)
+            reply = advise(dict(gt=90, lv=3, liveSession='one', liveRecovery=0,
+                                offerScope=('hand', 'one'), slots=[['珠光护手']]))
+        self.assertEqual((reply['heroId'], reply['hero']), (147, '萨勒芬妮'))
+        payload = json.loads(worker.query.call_args.args[1])
+        self.assertEqual(payload['heroId'], 147)
+        self.assertEqual(payload['liveData']['allPlayers'][0]['rawChampionName'], key)
+
+    def test_managed_offer_forwards_champion_id_through_advisor_state(self):
+        frame = dict(gameMode='KIWI', liveSession='one', liveRecovery=0, spells=[],
+                     championId=147, rawChampionName=None, championName=None)
+        worker = Mock()
+        worker.query.return_value = {'candidates': []}
+        with patch.object(live_feed, 'managed', return_value=True), \
+                patch.object(live_feed, 'read', side_effect=frame.copy):
+            advise = live_advisor.make_advise_fn(worker, require_offers=True)
+            reply = advise(dict(gt=90, lv=3, liveSession='one', liveRecovery=0,
+                                offerScope=('hand', 'one'), slots=[['珠光护手']]))
+        self.assertEqual((reply['heroId'], reply['hero']), (147, '萨勒芬妮'))
+        worker.query.assert_called_once()
+        payload = json.loads(worker.query.call_args.args[1])
+        self.assertEqual(payload['heroId'], 147)
+        self.assertEqual(payload['liveData']['allPlayers'][0]['championId'], 147)
+
+    def test_standalone_offer_keeps_only_the_local_champion_id(self):
+        worker = Mock()
+        worker.query.return_value = {'candidates': []}
+        with patch.object(live_feed, 'managed', return_value=False), \
+                patch.object(live_advisor, 'fetch_live', return_value=self._live(championId=147)):
+            advise = live_advisor.make_advise_fn(worker)
+            reply = advise(dict(gt=90, lv=3, offerScope=('hand', 'one'), slots=[['珠光护手']]))
+        self.assertEqual((reply['heroId'], reply['hero']), (147, '萨勒芬妮'))
+        payload = json.loads(worker.query.call_args.args[1])
+        self.assertEqual(payload['heroId'], 147)
+        self.assertEqual(payload['liveData']['allPlayers'], [dict(riotId='local', championId=147)])

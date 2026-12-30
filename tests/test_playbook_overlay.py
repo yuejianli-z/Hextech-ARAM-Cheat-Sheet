@@ -16,6 +16,9 @@ from game_states import CHAMPS, StateMachine, run, sample_of
 from overlay_policy import DisplayPolicy
 
 
+TAB_ARROWS = frozenset({'tab-prev', 'tab-next'})
+
+
 def _fixture_payload():
     vision = Path(data_snapshot.__file__).resolve().parent
     if '--run-suite' in sys.argv and vision != Path(sys.argv[1]).resolve()/'mvp/vision':
@@ -395,7 +398,7 @@ class PlaybookBounds(unittest.TestCase):
                         panel = guide.panel
                         self.assertLessEqual(panel.image.width,width)
                         self.assertLessEqual(panel.image.height,limit)
-                        self.assertEqual(set(panel.spots),{'prev','next'} if scene=='pick' else set())
+                        self.assertEqual(set(panel.spots),{'prev','next'} if scene=='pick' else TAB_ARROWS)
                         self.assertIsNone(guide.hover_rect)
                         for left,upper,right,bottom in panel.spots.values():
                             self.assertTrue(0 <= left < right <= panel.image.width)
@@ -502,6 +505,42 @@ class GameCursorTests(unittest.TestCase):
     def enter(self, control=333):
         self.api.WindowFromPoint.return_value = control
         return self.panel._wndproc(control, self.win.WM_SETCURSOR, control, 0x02000001)
+
+    def test_tab_arrows_accept_only_completed_foreground_clicks(self):
+        from playbook_overlay import PlaybookHUD
+
+        w, panel = self.win, self.panel
+        panel._cls = 'TestTabControls'
+        self.api.CreateWindowExW.side_effect = [555, 666]
+        guide = PlaybookHUD(self.fail)
+        owner = SimpleNamespace(target_hwnd=111, target_rect=(0, 0, 3840, 2160), mon={}, log_path=None)
+        state = {'heroId': 119}
+        with patch('playbook_overlay.Panel', RecordingPanel):
+            self.assertTrue(guide.show(owner, 'tab', state, False, None))
+        panel.size, panel.pos = guide.panel.image.size, guide.panel.pos
+        panel._set_controls(guide.panel.spots)
+        guide.panel.take_actions = panel.take_actions
+        self.assertEqual(len(panel._controls), 2)
+        self.assertEqual(panel._wndproc(panel.hwnd, w.WM_NCHITTEST, 0, 0), w.HTTRANSPARENT)
+        button = next(h for h, (action, _) in panel._controls.items() if action == 'tab-next')
+        self.assertEqual(panel._wndproc(button, w.WM_MOUSEACTIVATE, 0, 0), w.MA_NOACTIVATE)
+        self.assertEqual(panel._wndproc(button, w.WM_NCHITTEST, 0, 0), w.HTCLIENT)
+        l, t, r, b = panel._controls[button][1]
+        point = ((192 - panel.pos[1] - t) << 16) | (2222 - panel.pos[0] - l)
+        panel._wndproc(button, w.WM_LBUTTONDOWN, 0, point)
+        panel._wndproc(button, w.WM_LBUTTONUP, 0, r - l)  # Released outside.
+        self.assertEqual(panel.take_actions(), [])
+        panel._wndproc(button, w.WM_LBUTTONDOWN, 0, point)
+        self.api.GetForegroundWindow.return_value = 777
+        self.assertEqual(panel._wndproc(button, w.WM_NCHITTEST, 0, 0), w.HTTRANSPARENT)
+        panel._wndproc(button, w.WM_LBUTTONUP, 0, point)
+        self.api.GetForegroundWindow.return_value = 111
+        self.assertEqual(panel.take_actions(), [])
+        panel._wndproc(button, w.WM_LBUTTONDOWN, 0, point)
+        panel._wndproc(button, w.WM_LBUTTONUP, 0, point)
+        guide.hide()
+        self.assertEqual((guide.route, guide.progress.main), (1, 1))
+        self.assertEqual(panel.take_actions(), [])
 
     def test_only_game_sample_used_across_shop_controls(self):
         w, p = self.win, self.panel
@@ -900,7 +939,11 @@ class PlaybookHUDIntegration(unittest.TestCase):
         owner = SimpleNamespace(target_hwnd=111, target_rect=(0, 0, 1920, 1080), mon={}, log_path=None)
         state = {'heroId': 119, 'gameMode': 'KIWI', 'state': 'in_game'}
         self.assertTrue(hud.show(owner, 'tab', state, True, None))
+        self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
+        hud.panel.actions.append('tab-next')
         hud.apply_settings(GamePreferences(tab_strip_enabled=False))
+        self.assertFalse(hud.panel.spots)
+        self.assertEqual(hud.route, 0)
         hud.prime_tab(owner)
         self.assertIsNone(hud._tab_frame)
         self.assertFalse(hud.panel.visible)
@@ -1012,9 +1055,9 @@ class PlaybookHUDIntegration(unittest.TestCase):
             self.assertGreater(show(), base)
             cursor.return_value = None
             self.assertEqual(show(), base)
-            cursor.side_effect = AssertionError('Tab must be passive')
+            cursor.side_effect = AssertionError('Tab must not poll for hover')
             self.assertTrue(hud.show(owner, 'tab', state, False, None))
-            self.assertFalse(hud.panel.spots)
+            self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
 
     @patch('playbook_overlay.Panel', RecordingPanel)
     def test_shop_actions_do_not_leak_into_tab_or_pick(self):
@@ -1041,7 +1084,7 @@ class PlaybookHUDIntegration(unittest.TestCase):
         show('shop')
         self.assertEqual(hud.drawer, 'gear-0')
         show('tab')
-        self.assertFalse(hud.panel.spots)
+        self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
         show('pick')
         self.assertEqual(hud.progress.main, 1)
 
@@ -1070,7 +1113,7 @@ class PlaybookHUDIntegration(unittest.TestCase):
         self.assertEqual((hud.route,hud.followed,hud.progress.policy),(3,3,'follow'))
         hud.show(owner,'tab',state,False,None)
         self.assertEqual(hud.route,3)
-        self.assertFalse(hud.panel.spots)
+        self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
 
     @patch('playbook_overlay.Panel', RecordingPanel)
     def test_jeweled_augments_are_independent_in_matching_ticks_and_starlight(self):
@@ -1158,24 +1201,88 @@ class PlaybookHUDIntegration(unittest.TestCase):
             self.assertNotIn('next-match',hud.panel.spots)
 
     @patch('playbook_overlay.Panel', RecordingPanel)
-    def test_tab_is_read_only_including_hover_keys_and_stale_actions(self):
+    def test_tab_ignores_hover_shift_paging_and_unrelated_actions(self):
         from playbook_overlay import PlaybookHUD
+
         hud = PlaybookHUD(self.fail)
-        owner = SimpleNamespace(target_hwnd=5,target_rect=(-1920,0,0,1080),mon={},log_path=None)
-        def show():
-            self.assertTrue(hud.show(owner,'tab',{'heroId':119},True,lambda key: 0x8000))
-            self.assertFalse(hud.panel.spots)
+        owner = SimpleNamespace(target_hwnd=5, target_rect=(-1920, 0, 0, 1080), mon={}, log_path=None)
+
+        def show(*keys):
+            self.assertTrue(hud.show(owner, 'tab', {'heroId': 119}, True,
+                                     lambda key: 0x8000 if key in keys else 0))
+            self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
             self.assertIsNone(hud.hover_rect)
+
         with patch('playbook_overlay.cursor_local', side_effect=AssertionError('cursor read')):
             show()
-            base=hud.panel.image.tobytes()
-            hud.panel.actions.extend(('route-2','next','detail','dismiss','held-1048'))
+            base = hud.panel.image.tobytes()
+            show()  # A visible frame with no keys would arm ShiftPaging in pick or shop.
+            show(0x10, 0x27)
+            self.assertEqual(hud.route, 0)
+            show()
+            show(0x10, 0x25)
+            self.assertEqual(hud.route, 0)
+            hud.panel.actions.extend(('route-2', 'next', 'detail', 'dismiss', 'held-1048', 'policy-lock'))
             show()
             self.assertFalse(hud.expanded)
-            self.assertEqual(hud.route,0)
+            self.assertEqual((hud.route, hud.progress.policy), (0, 'auto'))
             self.assertFalse(hud.progress.held)
-            self.assertEqual(hud.panel.image.tobytes(),base)
-            self.assertEqual(hud.panel.uploads,1)
+            self.assertEqual(hud.panel.image.tobytes(), base)
+            self.assertEqual(hud.panel.uploads, 1)
+
+    @patch('playbook_overlay.Panel', RecordingPanel)
+    def test_tab_clicks_wrap_keep_lock_and_follow_across_scenes(self):
+        from playbook_overlay import PlaybookHUD
+
+        hud = PlaybookHUD(self.fail)
+        owner = SimpleNamespace(target_hwnd=5, target_rect=(-1920, 0, 0, 1080), mon={}, log_path=None)
+        state = {'heroId': 119}
+
+        def show(scene='tab'):
+            self.assertTrue(hud.show(owner, scene, state, False, None))
+            if scene == 'tab':
+                self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
+
+        show()
+        first = hud.panel.image.tobytes()
+        hud.panel.actions.append('tab-next')
+        show()
+        self.assertNotEqual(first, hud.panel.image.tobytes())
+        self.assertEqual((hud.route, hud.followed, hud.progress.main, hud.progress.policy), (1, 1, 1, 'follow'))
+        hud.hide()
+        hud.shop_anchor = (1310, 180, 1)
+        for scene in ('pick', 'book', 'shop', 'tab'):
+            with self.subTest(scene=scene):
+                show(scene)
+                self.assertEqual((hud.route, hud.followed, hud.progress.main), (1, 1, 1))
+                if scene != 'tab':
+                    self.assertTrue(TAB_ARROWS.isdisjoint(hud.panel.spots))
+
+        hud.progress.select(1, 'lock')
+        last = len(hud.progress.routes) - 1
+        for action, target in (('tab-prev', 0), ('tab-prev', last), ('tab-next', 0)):
+            hud.panel.actions.append(action)
+            show()
+            self.assertEqual((hud.route, hud.followed, hud.progress.main, hud.progress.policy),
+                             (target, target, target, 'lock'))
+
+    @patch('playbook_overlay.Panel', RecordingPanel)
+    def test_tab_completed_click_survives_immediate_release_once(self):
+        from playbook_overlay import PlaybookHUD
+
+        hud = PlaybookHUD(self.fail)
+        owner = SimpleNamespace(target_hwnd=5, target_rect=(0, 0, 1920, 1080), mon={}, log_path=None)
+        state = {'heroId': 119}
+        self.assertTrue(hud.show(owner, 'tab', state, False, None))
+        self.assertIn('tab-next', hud.panel.spots)
+        hud.panel.actions.append('tab-next')
+        hud.hide()  # Key up after mouse up, before the next Tab render.
+        self.assertFalse(hud.panel.spots)
+        self.assertEqual((hud.route, hud.followed, hud.progress.policy), (1, 1, 'follow'))
+        self.assertTrue(hud.show(owner, 'book', state, False, None))
+        self.assertEqual(hud.route, 1)
+        self.assertTrue(hud.show(owner, 'tab', state, False, None, visit=2))
+        self.assertEqual((hud.route, hud.progress.main), (1, 1))
 
     @patch('playbook_overlay.Panel', RecordingPanel)
     def test_manual_close_individual_plate_for_one_visit(self):
@@ -1203,7 +1310,7 @@ class PlaybookHUDIntegration(unittest.TestCase):
         show(1)
         self.assertNotIn('dismiss-items',hud.panel.spots)
         show(1,'tab')
-        self.assertFalse(hud.panel.spots)
+        self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
         show(1)
         self.assertNotIn('dismiss-items',hud.panel.spots)
         show(2)
@@ -1218,7 +1325,7 @@ class PlaybookHUDIntegration(unittest.TestCase):
 
         def show(*keys,scene='pick'):
             self.assertTrue(hud.show(owner,scene,{'heroId':119},True,lambda k: 0x8000 if k in keys else 0))
-            self.assertEqual(set(hud.panel.spots),{'prev','next'} if scene=='pick' else set())
+            self.assertEqual(set(hud.panel.spots),{'prev','next'} if scene=='pick' else TAB_ARROWS)
 
         show()
         show(0x10,0x27)
@@ -1245,7 +1352,7 @@ class PlaybookHUDIntegration(unittest.TestCase):
         def step(*keys, enabled=True):
             self.assertFalse(hud.book.poll(hud,enabled,lambda k: 0x8000 if k in keys else 0,True))
             self.assertTrue(hud.show(owner,'tab',state,False,None))
-            self.assertFalse(hud.panel.spots)
+            self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
             return hud.route
 
         self.assertEqual(step(0x27),0)
@@ -1410,7 +1517,7 @@ class SonaPlaybookRegression(unittest.TestCase):
             show('tab')
             expected, _ = render_tab_banner(*render.call_args.args[:6], paint='gold')
             self.assertEqual(hud.panel.image.tobytes(), expected.tobytes())
-        self.assertFalse(hud.panel.spots)
+        self.assertEqual(set(hud.panel.spots), TAB_ARROWS)
         show('book')
         self.assertTrue({'route-0', 'route-1'} <= hud.panel.spots.keys())
         self.assertFalse({'policy-auto', 'policy-follow', 'policy-lock'} & hud.panel.spots.keys())

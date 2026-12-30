@@ -79,15 +79,59 @@ class StateAudit204(unittest.TestCase):
         paid = me(6, items=[dict(itemID=3006, count=2)])
         other = me(6, items=[])
         other['allPlayers'][1]['championName']='UnknownFixture'
-        _, rows, reads = self.simulate([start,start,level,other,level,missing,corrupt,paid,paid])
+        frames, rows, reads = self.simulate([start,start,level,other,level,missing,corrupt,paid,paid])
         self.assertEqual(reads, 9)
-        self.assertEqual([x['heroId'] for x in rows], [11,11,None,11,11,11])
-        self.assertEqual([x['level'] for x in rows], [5,6,6,6,6,6])
-        self.assertEqual([x['inventoryIds'] for x in rows], [[],[],[],[],None,[3006,3006]])
+        # An unreadable label for the same local champion no longer clears
+        # all panels for one tick or restarts card recognition.
+        self.assertEqual([x['championId'] for x in frames], [11] * 9)
+        self.assertEqual(len({x['liveSession'] for x in frames}), 1)
+        self.assertEqual([x['heroId'] for x in rows], [11] * 4)
+        self.assertEqual([x['level'] for x in rows], [5,6,6,6])
+        self.assertEqual([x['inventoryIds'] for x in rows], [[],[],None,[3006,3006]])
         self.assertTrue(all(x['source']=='lcu2999' for x in rows))
         self.assertEqual(self.metrics.counts['live_inventory_unavailable'],2)
-        self.assertEqual(self.metrics.counts['live_hero_unavailable'],1)
+        self.assertEqual(self.metrics.counts['live_hero_unavailable'],0)
         self.assertNotIn('riotId', json.dumps(rows))
+
+    def test_identity_gap_is_not_another_player_or_a_new_game(self):
+        def me(**kw):
+            row = packet(level=5, isDead=False, respawnTimer=0)
+            row['allPlayers'][1].update(kw)
+            return row
+        first = me(championId=11, championName='bad')
+        absent = me()
+        absent['allPlayers'].pop()
+        blank = me(championName='')
+        new = me(championName='')
+        new['gameData']['gameTime'] = .1
+        frames, _, _ = self.simulate([first, absent, blank, new])
+        self.assertIsNone(frames[1])
+        self.assertEqual(frames[2]['championId'], 11)
+        self.assertIsNone(frames[3]['championId'])
+        self.assertNotEqual(frames[0]['liveSession'],frames[3]['liveSession'])
+
+    def test_changing_local_owner_or_level_revokes_cached_id(self):
+        first = packet(level=8)
+        for change in ('owner', 'level'):
+            other = packet(level=8)
+            me = other['allPlayers'][1]
+            me['championName'] = ''
+            if change == 'owner':
+                me['riotId'] = other['activePlayer']['riotId'] = 'second'
+            else:
+                me['level'] = 3
+            frames, _, _ = self.simulate([first, other])
+            self.assertEqual(frames[0]['championId'], 11)
+            self.assertIsNone(frames[1]['championId'])
+
+    def test_direct_live_id_can_correct_a_cached_number(self):
+        first = packet(level=3)
+        second = packet(level=3, championId=12)
+        with patch.object(gs, 'CHAMPS', dict(gs.CHAMPS, Beta=dict(id=12, zh='B'))):
+            frames, rows, _ = self.simulate([first, second])
+        self.assertEqual([r['heroId'] for r in rows], [11, 12])
+        self.assertEqual([r['championId'] for r in frames], [11, 12])
+        self.assertNotEqual(frames[0]['liveSession'], frames[1]['liveSession'])
 
     def test_shared_first_death_sample_does_not_wait_for_second_display_sample(self):
         raw = packet()

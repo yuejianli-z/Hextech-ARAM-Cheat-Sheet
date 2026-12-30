@@ -818,7 +818,7 @@ SOFTWARE.
         <DockPanel Margin="0,19,0,8">
          <TextBlock Text="查看与切换" Style="{StaticResource SettingsSection}"/><Border Style="{StaticResource SettingsRule}"/>
         </DockPanel>
-        <TextBlock x:Name="GameManualHint" Text="按住 Tab 速查，左右键切换套路，松开收起。推荐栏不响应点击。" Style="{StaticResource SettingsCopy}"/>
+        <TextBlock x:Name="GameManualHint" Text="按住 Tab 查看套路，点击名称两侧的箭头或按 ← / → 切换。" Style="{StaticResource SettingsCopy}"/>
         <TextBlock Text="按住 ~ 查看手册，点击右侧圆标可固定手册。" Style="{StaticResource SettingsCopy}" Margin="0,6,0,0"/>
         <TextBlock x:Name="ShiftPagingHint" Text="选卡或打开商店时，按 Shift + ← / → 切换套路，其他面板同步选中。" Style="{StaticResource SettingsCopy}" Margin="0,6,0,0"/>
        </StackPanel>

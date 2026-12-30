@@ -45,39 +45,21 @@ LOG, ADVICE, STOP = OUT + '/slot-log.jsonl', OUT + '/advice.jsonl', OUT + '/STOP
 
 
 def _hero_lookup(heroes):
-    # Index only immutable fields once. Preserve the first match in source
-    # order and alias precedence even with ambiguous or missing labels.
-    aliases, names = {}, {}
-    for hero in heroes:
-        pair = hero['id'], hero['name']
-        alias = hero.get('alias')
-        if alias:
-            aliases.setdefault(alias.lower(), pair)
-        names.setdefault(hero['name'], pair)
-    return aliases, names
+    return live_feed.champion_index(heroes)
 
 
 def hero_from_live(live, heroes, *, indexed=False):
-    """从 2999 的 allgamedata 找到本人英雄的 id; 找不到返回 (None, None)。
-    先用 rawChampionName 末段 (英文别名) 对 heroes[].alias, 再用中文名对 heroes[].name。"""
+    """Prefer a validated ID from the unique local row. Older feeds only have names."""
     try:
         me_id = live['activePlayer']['riotId']
-        me = next(p for p in live['allPlayers'] if p.get('riotId') == me_id)
-    except (KeyError, StopIteration, TypeError):
+        if not me_id:
+            return None, None
+        me, = (p for p in live['allPlayers'] if p.get('riotId') == me_id)
+    except (KeyError, ValueError, TypeError, AttributeError):
         return None, None
-    alias = (me.get('rawChampionName') or '').split('_')[-1].lower()
-    aliases, names = heroes if indexed else _hero_lookup(heroes)
-    name = me.get('championName')
-    match = aliases.get(alias) or names.get(name)
-    if match:
-        return match
-    # Some live frames supply only the English display name. Like the
-    # state reader, accept punctuation in e.g. Kai'Sa when the key is Kaisa.
-    if isinstance(name, str) and name.isascii():
-        key = ''.join(ch for ch in name.lower() if ch.isalnum())
-        if key in aliases:
-            return aliases[key]
-    return None, name
+    index = heroes if indexed else _hero_lookup(heroes)
+    match = live_feed.resolve_champion(me, index)
+    return match or (None, me.get('championName'))
 
 
 class Advisor:
@@ -173,7 +155,7 @@ def _offer_player(live):
     if player is None:
         return None
     riot_id = live['activePlayer'].get('riotId') or 'local'
-    own = {k:player[k] for k in ('championName', 'rawChampionName', 'summonerSpells') if k in player}
+    own = {k:player[k] for k in ('championId', 'championName', 'rawChampionName', 'summonerSpells') if k in player}
     own['riotId'] = riot_id
     return {'activePlayer':{'riotId':riot_id}, 'allPlayers':[own]}
 
@@ -392,9 +374,9 @@ def _bundled_hero_index():
 def make_advise_fn(worker=None, *, require_offers=False):
     heroes = _bundled_hero_index()
     cache = {}
-    resource_revision, resource_index = None, ({}, {})
+    resource_revision, resource_index = None, _hero_lookup(())
 
-    def updated_hero(live):
+    def updated_hero(live, cid=None):
         # The bundled index is the fast path. Only a missing champion needs
         # the validated v2 catalog. Keep just the hero names between offers.
         import data_snapshot
@@ -406,6 +388,8 @@ def make_advise_fn(worker=None, *, require_offers=False):
                     dict(id=int(key), name=hero['name'], alias=hero.get('alias') or key)
                     for key, hero in (entries or {}).items())
                 resource_revision = revision
+            if cid:
+                return resource_index.by_id.get(cid, (None, None))
             return hero_from_live(live, resource_index, indexed=True)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
             return None, None
@@ -430,9 +414,20 @@ def make_advise_fn(worker=None, *, require_offers=False):
             if live is not None:
                 cache['live'] = _offer_player(live)
             live = cache.get('live')
-        hero_id, hero_name = hero_from_live(live, heroes, indexed=True) if live else (None, None)
-        if require_offers and scope and live and hero_id is None:
-            hero_id, hero_name = updated_hero(live)
+        # advisor_state already narrowed the managed frame to one local
+        # player. An ID from an updated catalog must never fall back to a
+        # different bundled champion just because a display name matches.
+        rows = (live or {}).get('allPlayers') or ()
+        trusted = (live_feed.champion_id(rows[0].get('championId'))
+                   if live_feed.managed() and len(rows) == 1 and
+                   rows[0].get('riotId') == (live.get('activePlayer') or {}).get('riotId') == 'local'
+                   else None)
+        if trusted:
+            hero_id, hero_name = heroes.by_id.get(trusted) or updated_hero(live, trusted)
+        else:
+            hero_id, hero_name = hero_from_live(live, heroes, indexed=True) if live else (None, None)
+            if require_offers and scope and live and hero_id is None:
+                hero_id, hero_name = updated_hero(live)
         if require_offers and scope and live_feed.managed() and hero_id is None:
             raise MissingHero('Missing hero in snapshot')
         inp = {'heroId': hero_id, 'slots': req['slots'], 'liveData': live,

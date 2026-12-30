@@ -117,6 +117,70 @@ class HomeLobby(unittest.TestCase):
         self.assertNotIn('phase_retry',self.cache)
         self.assertNotIn('route_pauses',self.cache)
 
+    def _observe_room(self, *, phase='Lobby', snapshot=(2,), game=False, delay=0.):
+        # Exercise the real independent phase and process caches, unlike tick().
+        def process():
+            self.cache.update(client_pair=(1,2),game_process=game)
+            return snapshot
+        def read(*_):
+            self.t+=delay
+            return phase
+        def submit(fn,pt):
+            f=Future()
+            f.set_result(fn(pt))
+            return f
+        self.pool.submit.side_effect=submit
+        self.enterContext(patch.dict(g._draft))
+        self.enterContext(patch.dict(g._champ))
+        self.enterContext(patch.object(g,'_poll_draft_log'))
+        self.probe=self.enterContext(patch.object(g,'_lcu_process_ids',side_effect=process))
+        self.phase_read=self.enterContext(patch.object(g,'_lcu_json',side_effect=read))
+
+    def test_quiet_room_keeps_phase_and_party_between_normal_reads(self):
+        self._observe_room()
+        self.cache.update(phase_at=0.,process_probe_at=0.)
+        start=self.t
+        for tick in range(25):
+            self.t=start+.4*tick
+            self.assertIsNone(g.champ_select_payload(self.t))
+            row=self.display.poll(True,self.cache['phase'])
+            self.assertEqual(row.get('lobbyPhase'),'Lobby',tick)
+            self.assertTrue(g._restart_idle(self.t),tick)
+            if tick:
+                self.assertEqual((row.get('partySize'),row.get('lobbyMode')),(3,'海克斯大乱斗'))
+        self.assertEqual(self.phase_read.call_count,13)
+        self.assertEqual(self.probe.call_count,9)
+        self.assertEqual(self.pool.submit.call_count,1)
+
+    def test_cached_room_does_not_survive_replaced_client_or_failed_snapshot(self):
+        self._observe_room()
+        for ids in ((9,),(),None,(2,9)):
+            with self.subTest(ids=ids),patch.dict(self.cache),patch.object(g,'_lcu_process_ids',return_value=ids):
+                self.cache.update(process_probe_at=self.t-1.2,phase_at=self.t-.4)
+                g.champ_select_payload(self.t)
+                self.assertEqual(self.display.poll(True,self.cache['phase']),{})
+                self.assertFalse(g._restart_idle(self.t))
+        self.phase_read.assert_not_called()
+        self.pool.submit.assert_not_called()
+
+    def test_cached_room_stops_when_game_appears(self):
+        self._observe_room(game=True)
+        self.cache.update(process_probe_at=self.t-1.,phase_at=self.t-.4)
+        g.champ_select_payload(self.t)
+        self.assertFalse(g._restart_idle(self.t))
+        self.assertEqual(self.display.poll(True,self.cache['phase']),{})
+        self.phase_read.assert_not_called()
+        self.pool.submit.assert_not_called()
+
+    def test_slow_reply_crossing_snapshot_deadline_preserves_queue(self):
+        self._observe_room(phase='Matchmaking',delay=.23)
+        self.cache.update(process_probe_at=self.t-.8,phase_at=self.t-.8)
+        g.champ_select_payload(self.t)
+        self.assertEqual(self.display.poll(True,self.cache['phase']),dict(lobbyPhase='Matchmaking'))
+        self.assertFalse(g._restart_idle(self.t))
+        self.phase_read.assert_called_once()
+        self.probe.assert_called_once()
+
     def test_state_log_edges_independent_of_heartbeat_and_game_mode(self):
         def phase(**_):
             return self.cache['phase']
