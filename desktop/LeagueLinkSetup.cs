@@ -1221,6 +1221,10 @@ internal static partial class ManagedRetirement {
             Exe="7484f6ab1671d044c3503916d949acd7c48630b0a8993bdd747fcfbdd6ea0e19",
             Id="905fce86ec7265bf61bf7074e74d3c91d7d6a60b194323892219dd2998310ef2",
             Manifest="b2306abbbd37ab07ef791d9be6ad343cfd63261d3e3e5d17393d78a3b235f6f0" };
+        if (label=="0.2.43") return new Stamp { Label=label, Link="a4ca8498d70d80d986e8af256ccd3bfc6add9b7c53f7ffec31bffc7ee72a3613",
+            Exe="2de0a470a7a9cb177dfe519d0002c0b8017ecd93d3db76186a9049dbe20e89f9",
+            Id="52a804b98dc0676533a41c5bc8ee7f902a06ced14edbf345c057773a70e76ae5",
+            Manifest="b7ed58bdba10b68ee880f559033a4978706b3b772924417870c5c76e3062519b" };
         if (label=="0.2.40") return new Stamp { Label=label, Link="a4ca8498d70d80d986e8af256ccd3bfc6add9b7c53f7ffec31bffc7ee72a3613",
             Exe="18615733b1eccc27755e725134b050da5f6e424a61561c07bbd23bf7f1aa3cd9",
             Id="88d396c97b495c2500c0fef4283756be521afcceae6aac9ec849bcb918d9b7af",
