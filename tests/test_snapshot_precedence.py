@@ -29,7 +29,7 @@ class SnapshotPrecedenceTest(unittest.TestCase):
         self.base.mkdir(parents=True)
         self.cache.mkdir(parents=True)
         runtime_node = Path(snapshot.__file__).resolve().parent.parent / 'data-snapshot.js'
-        node_source = runtime_node if runtime_node.is_file() else ROOT / 'mvp-src/data-snapshot.js'
+        node_source = runtime_node if runtime_node.is_file() else ROOT / 'src/recommendation/data-snapshot.js'
         shutil.copy2(node_source, self.app / 'data-snapshot.js')
         # The candidate release-check deliberately restricts PATH to Windows
         # system folders; use the same Node executable shipped in the EXE.

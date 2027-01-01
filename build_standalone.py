@@ -59,8 +59,8 @@ def sources():
     mapping = {'runtime/python/rune_unpack.py': ROOT / 'tools/bundle_unpack.py'}
     for folder, dest, kinds in (
         ('src', 'mvp/vision', ('.py', '.manifest', '.ps1')),
-        ('mvp-src', 'mvp', ('.js', '.json')),
-        ('mvp-src/data', 'mvp/data', ('.js',)),
+        ('src/recommendation', 'mvp', ('.js', '.json')),
+        ('src/recommendation/data', 'mvp/data', ('.js',)),
     ):
         for p in (ROOT / folder).iterdir():
             if p.is_file() and p.suffix in kinds:
@@ -86,6 +86,8 @@ def check_paths(archive, replacements, seed_sha256):
     missing = set(replacements) - set(records)
     # 0.1.87 adds one Python module to the otherwise compatible 0.1.86 payload.
     if missing and not (
+            (seed_sha256 == '2de0a470a7a9cb177dfe519d0002c0b8017ecd93d3db76186a9049dbe20e89f9' and
+             missing == {'mvp/vision/route_badge.py', 'mvp/vision/route_hit_glow.py'}) or
             (seed_sha256 == '360eba510965415e29a57690f7d5ae7cefec0d0fcb4779b5546557db12d047c0' and missing == set(['mvp/vision/event_journal.py'])) or
             (seed_sha256 == SEED_086 and missing == {RESOURCE_UPDATE}) or
             (seed_sha256 == SEED_094 and missing == {'mvp/vision/live_feed.py'})):
@@ -209,7 +211,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', required=True, type=Path, help='Trusted release EXE from this tag')
     parser.add_argument('--sha256', required=True, help='Expected SHA-256 from this release')
-    parser.add_argument('--version', default='0.2.43')
+    parser.add_argument('--version', default='0.2.46')
     parser.add_argument('--check', action='store_true', help='Check unpacking and run offline tests')
     opts = parser.parse_args()
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 14):
