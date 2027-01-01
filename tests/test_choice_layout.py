@@ -57,15 +57,57 @@ class ChoiceLayout(unittest.TestCase):
         with (patch.object(shower, 'choice_capture', return_value=Mock()),
               patch.object(overlay, 'choice_visibility_occlusions', return_value=([], [])),
               patch.object(choice_layout, 'still_visible', return_value=True) as rails,
-              patch.object(choice_layout, 'captured_detail_lane', return_value='below')):
+              patch.object(choice_layout, 'captured_detail_lane', return_value='blocked')):
             result = shower.reroll_layout(key, rect, (90, None, 180))
             self.assertEqual(result['frames'], frames)
             self.assertEqual(result['footerHeights'], [90, None, 180])
-            self.assertEqual(shower.choice_detail_lane, 'below')
+            self.assertEqual(shower.choice_detail_lane, 'blocked')
             self.assertIsNone(shower.reroll_layout(('another-offer', 42, rect, 3), rect, (180,)*3))
             rails.assert_called_once()
             rails.return_value = False
             self.assertIsNone(shower.reroll_layout(key, rect, (180,)*3))
+
+    def test_detail_over_card_blocks_even_when_space_under_cards_is_clear(self):
+        from unittest.mock import Mock
+        import numpy as np
+
+        for width, height, count in ((1280, 720, 3), (1920, 1080, 4)):
+            frames = choice_layout.viewport_frames(width, height, count)
+            x, y, w, h = frames[-1]
+            left, top = -width, 37
+            rect = (left, top, left + width, top + height)
+            pixels = np.zeros((height, width, 3), dtype=np.uint8)
+            reads = []
+
+            def line(start, row, end):
+                reads.append(row)
+                return pixels[row, start:end]
+
+            def grab(box):
+                self.assertEqual(box['height'], 1)
+                start = box['left'] - left
+                rgb = line(start, box['top'] - top, start + box['width'])
+                return rgb[None, :, ::-1]
+
+            capture = Mock(grab=grab)
+            witness = (x + w//4, y + round(h*.82), w//2, w//2)
+            for fraction in (.70, .82, .94):
+                with self.subTest(count=count, fraction=fraction):
+                    reads.clear()
+                    row = y + round(h*fraction)
+                    # Isolate one native tooltip scanline. The old fallback strip stays empty.
+                    pixels[row, x:x+w] = (8, 12, 16)
+                    pixels[row, (x, x+w-1)] = (165, 125, 60)
+                    self.assertEqual(choice_layout.detail_lane((width, height), frames, line), 'blocked')
+                    self.assertEqual(choice_layout.captured_detail_lane(capture, rect, frames), 'blocked')
+                    self.assertEqual(choice_layout.captured_detail_lane(capture, rect, frames, witness),
+                                     ('blocked', False))
+                    self.assertTrue(all(y <= scan < y+h for scan in reads))
+                    pixels[row] = 0
+                    self.assertIsNone(choice_layout.detail_lane((width, height), frames, line))
+                    self.assertIsNone(choice_layout.captured_detail_lane(capture, rect, frames))
+                    self.assertEqual(choice_layout.captured_detail_lane(capture, rect, frames, witness),
+                                     (None, True))
 
     def event(self, identifiers):
         from card_presets import official_cards
@@ -680,7 +722,7 @@ class ChoiceLayout(unittest.TestCase):
             self.assertGreater(side.inline_anchor[0], shower.choice_probe['frames'][0][0] +
                                shower.choice_probe['frames'][0][2])
 
-            # A tall native tooltip covers both safe placements; retain the probe for recovery.
+            # Keep the measured card geometry while a native tooltip hides the overlay.
             inline.hide.reset_mock()
             shower.choice_detail_lane = 'blocked'
             self.assertTrue(shower.show(occluded))
@@ -728,11 +770,25 @@ class ChoiceLayout(unittest.TestCase):
                 self.assertTrue(shower.inline_placed)
                 self.assertEqual(shower.choice_probe['footerHeights'], [90, 180, 180])
                 layouts.append(shower.choice_probe['bands'])
-                shower.choice_detail_lane = 'below'
+                initial_anchor = inline.inline_anchor
+                initial_pixels = inline.show_image.call_args.args[0].tobytes()
+                inline.reset_mock()
+                side.reset_mock()
+                shower.choice_detail_lane = 'blocked'
                 self.assertTrue(shower.show(self.event((2102, 1048, 1058))))
+                self.assertFalse(shower.inline_placed)
+                inline.hide.assert_called_once()
+                side.hide.assert_called_once()
+                inline.show_image.assert_not_called()
+                side.show_image.assert_not_called()
                 self.assertEqual(shower.choice_probe['footerHeights'], [90, 180, 180])
                 shower.choice_detail_lane = None
                 self.assertTrue(shower.show(self.event((2102, 1048, 1058))))
+                self.assertTrue(shower.inline_placed)
+                inline.show_image.assert_called_once()
+                side.show_image.assert_called_once()
+                self.assertEqual(inline.inline_anchor, initial_anchor)
+                self.assertEqual(inline.show_image.call_args.args[0].tobytes(), initial_pixels)
                 self.assertEqual(shower.choice_probe['bands'], layouts[-1])
                 capture.grab.assert_called_once()
         self.assertEqual(layouts[0], layouts[1])
@@ -961,7 +1017,16 @@ class ChoiceLayout(unittest.TestCase):
             expected=panel_tactical.choice(ev,1,embedded=True).crop((16,177+i*136,345,300+i*136))
             self.assertEqual(image.crop((x,0,x+329,123)).tobytes(),expected.tobytes())
 
-    def test_card_keeps_comparable_numbers_in_tooltip_lane_and_breakdown_in_sidebar(self):
+    def test_stale_detail_flag_cannot_crop_rows_or_paint_a_dark_strip(self):
+        event = {'slots': [['a'], ['b'], ['c']]}
+        layout = {'bands': [(x, 0, x+329, 123) for x in (0, 400, 800)]}
+        expected, anchor = choice_layout.render(event, layout)
+        actual, position = choice_layout.render(event, dict(layout, detailLane=True))
+        self.assertEqual(position, anchor)
+        self.assertEqual(actual.size, expected.size)
+        self.assertTrue(actual.tobytes() == expected.tobytes())
+
+    def test_card_keeps_comparable_numbers_in_embedded_rows_and_breakdown_in_sidebar(self):
         event={'winrate':{'rows':[
             {'id':2099,'name':'飞升仪式','rankInTier':35,'tierTotal':45,
              'stat':{'wr':.512,'games':65812,'sample':{'currentGames':5144,'previousGames':60668,'previousPatch':'16.22'}}},

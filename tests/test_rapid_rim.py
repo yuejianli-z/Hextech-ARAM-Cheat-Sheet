@@ -100,7 +100,9 @@ class Match:
     def draw(self,t=26645,**override):
         assert self.visit is None
         prior = vars(self.policy.recommendation_visit).copy()
-        args = dict(policy=self.policy,sh=NS(choice_glow=self.ui,inline_placed=True,comparison_panel=1),
+        route_light = NS(active=True, hide=Mock(), sync=Mock())
+        args = dict(policy=self.policy,sh=NS(choice_glow=self.ui,inline_placed=True,comparison_panel=1,
+                                            route_light=route_light),
                     layout=dict(bands=[True]*self.n),offer=self.offer,offer_visit=None,offer_key=self.key,
                     focused=True, choices=(self.item,),time=NS(time=lambda:t/1000), guide=NS(panel=1),
                     settings=NS(recommendation_volume=100),rows=self.rows,p=1,CLIP_STYLE="fixed")
@@ -108,6 +110,8 @@ class Match:
         self.ui.show.reset_mock()
         self.ui.hide.reset_mock()
         exec(shadow,args)
+        route_light.hide.assert_called_once_with()
+        route_light.sync.assert_not_called()
         assert vars(self.policy.recommendation_visit)==prior
         if self.ui.show.called:
             assert self.ui.show.call_count==1 and not self.ui.hide.called

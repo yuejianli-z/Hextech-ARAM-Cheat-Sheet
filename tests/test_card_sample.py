@@ -65,16 +65,16 @@ class CardSampleTest(TestCase):
             draw.rectangle((x+43,y,x+43+w-1,y+h-1),outline='white',width=8)
         self.assertIsNotNone(self.verify(scene,3,calls=2)[0])
 
-    def test_tooltip_uses_identical_below_and_blocked_lanes(self):
+    def test_tooltip_blocks_stats_regardless_of_space_below_cards(self):
         for count in (3,4):
             scene = Image.new('RGB',(1920,1080))
             draw = ImageDraw.Draw(scene)
             for x,y,w,h in layout.viewport_frames(*scene.size,count):
                 draw.rectangle((x,y,x+w-1,y+h-1),outline='white',width=10)
             self.assertIsNone(self.verify(scene,count)[1])
-            for bottom,expected in ((708,'below'), (875,'blocked')):
+            for bottom in (708,875):
                 draw.rectangle((710,570,1210,bottom),fill=(8,12,16),outline=(160,108,52),width=3)
-                self.assertEqual(self.verify(scene,count)[1],expected)
+                self.assertEqual(self.verify(scene,count)[1],'blocked')
 
     def test_missing_or_truncated_sample_is_not_used(self):
         class Capture:
