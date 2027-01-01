@@ -60,7 +60,7 @@ def _held_winrate_winner(offer, rows, eligible):
     return unique_display_winner(rows, eligible)
 
 
-def recommendations(offer, rows, observed, followed_route=None, *, style='tier-motion'):
+def recommendations(offer, rows, observed, followed_route=None, *, style='tier-motion', live_routes=None):
     slots = offer.get('slots') or ()
     if (offer.get('recognizing') or offer.get('choiceComplete') is False
             or (offer.get('statisticsCurrent') is False and style != square.DEFAULT_STYLE)
@@ -81,11 +81,21 @@ def recommendations(offer, rows, observed, followed_route=None, *, style='tier-m
     else:
         best = [i for i, row in enumerate(rows) if row.get('best')]
         winner = best[0] if len(best) == 1 and best[0] in eligible else None
-    _, cards = match_offer(offer.get('heroId'), offer, observed)
+    hero = offer.get('heroId')
+    # Use the same route order as the visible guide, even if a cramped card
+    # could not fit its footer badge. Matching never selects or follows a route.
+    _, cards = match_offer(hero, offer, observed, routes=live_routes)
+    include_others = (live_routes and followed_route is not None
+                      and 0 <= followed_route < len(live_routes))
     selected = []
     for i in eligible:
-        routes = cards[i].routes if i < len(cards) and cards[i] else ()
+        card = cards[i] if i < len(cards) else None
+        routes = card.routes if card else ()
         core = any(is_core and (followed_route is None or followed_route==r) for r,is_core in routes)
+        if not core and include_others and card and card.rune_id == rows[i]['id']:
+            core = any(is_core and live_routes[r].get('kind') != 'stats'
+                       and live_routes[r].get('heroId', hero) == hero
+                       for r, is_core in routes)
         if core or i==winner:
             signal = ('both' if core else 'win') if i==winner else 'route'
             selected.append((i,rows[i]['id'],rows[i]['tier'],signal))
@@ -104,6 +114,14 @@ def _same_confirmed_hand(previous, visit):
     # follow-selection revision. The latter only rearms route recommendations.
     return (isinstance(previous,tuple) and isinstance(visit,tuple)
             and len(previous) == len(visit) == 2 and previous[0] == visit[0])
+
+
+def _only_follow_changed(previous, current):
+    # Keep the full native key (including revision) for provisional rim checks.
+    return (isinstance(previous, tuple) and isinstance(current, tuple)
+            and len(previous) == len(current) == 10
+            and previous[:8] == current[:8] and previous[9] == current[9]
+            and previous[8] != current[8])
 
 
 def same_confirmed_layout_hand(previous, current):
@@ -128,6 +146,8 @@ class ChoiceGlow:
         self.tail_cycle = self.tail_cycle_future = None
         self.tail_next = None
         self.slot = 0
+        self.badge_slots = ()
+        self.badge_frame = None
         self.shared_source = True
         self.source_slots = ()
         self.entry_slots = None
@@ -171,6 +191,7 @@ class ChoiceGlow:
         self.idle_playing = False
 
     def _hide_entry(self):
+        self.badge_frame = None
         self._cancel_square()
         if self.tail_cancel:
             self.tail_cancel.set()
@@ -331,6 +352,12 @@ class ChoiceGlow:
             self.raised = restarting or index==count-1
             self.drawn = (identity,index)
             self.entry_frame = index
+            # The seal follows the committed frame number only. Never read,
+            # retain or replace the card's emission or its idle rim.
+            self.badge_frame = None
+            if index != count-1 and effect in ('win', 'both') and self.slot in self.badge_slots:
+                from route_hit_glow import badge_sample
+                self.badge_frame = badge_sample(index, effect)
             if restarting or late or index<due:
                 # All slots use the same presentation tick. Only commit that
                 # timestamp after the window has actually accepted the frame.
@@ -522,6 +549,7 @@ class ChoiceLights:
         self.presented_entries = set()
         self.offer_key = None
         self.delivered = set()
+        self.deferred_win = None
         self.detection_pause_at = None
         self.detection_pause_used = 0.
         self.detection_gap_at = None
@@ -736,7 +764,7 @@ class ChoiceLights:
             slot.raised = False
 
     def show(self, owner, layout, choices, visit, rows, interactive, style='tier-motion', sound=True,
-             *, allow_entry=True, effect_mode='full', volume=100, offer_key=None):
+             *, allow_entry=True, effect_mode='full', volume=100, offer_key=None, route_ready=None):
         if self._closed:
             return
         active = {item[0]:item for item in choices}
@@ -760,11 +788,29 @@ class ChoiceLights:
             self.volume = volume
             self.audio.stop()
         new_visit = visit != self.sound_visit
+        follow_changed = fixed and new_visit and _same_confirmed_hand(self.sound_visit,visit)
+        same_offer = (fixed and offer_key is not None and
+                      (offer_key == self.offer_key or
+                       (follow_changed and _only_follow_changed(self.offer_key, offer_key))))
         # A reroll still invalidates every visible window until the detector
         # confirms the new hand. Remember only the exact recommendations
         # already presented, never pixels or a decision about the new winner.
-        if not fixed or offer_key is None or offer_key != self.offer_key:
+        stale_win = None
+        if not same_offer:
             self.delivered.clear()
+        elif route_ready is False and self.delivered:
+            # A stale guide may hide a core or reduce a double match to a win.
+            # Retain its receipt only while the exact card is still observed.
+            keep = set(active.values())
+            for item in self.delivered:
+                if item[3] == 'both' and active.get(item[0]) == (*item[:3], 'win'):
+                    keep.add(item)
+                    stale_win = active[item[0]]
+                elif item[3] == 'route' and item[0] not in active and item[0] < len(rows):
+                    row = rows[item[0]]
+                    if (row.get('id'), row.get('tier')) == item[1:3]:
+                        keep.add(item)
+            self.delivered.intersection_update(keep)
         else:
             self.delivered.intersection_update(active.values())
         self.offer_key = offer_key
@@ -793,8 +839,9 @@ class ChoiceLights:
             if self.detection_confirmed_at is None and not pause_expired:
                 self.detection_pause_used += max(0.,now-self.detection_gap_at)
         self._clear_detection_pause()
+        initial = (not follow_changed if new_visit else
+                   self.pending_initial_entry and not self.pending_follow_change)
         if new_visit:
-            follow_changed = fixed and _same_confirmed_hand(self.sound_visit,visit)
             self.sound_visit = visit
             self.sounded.clear()
             self.entry_items.clear()
@@ -806,8 +853,9 @@ class ChoiceLights:
                 self.log(f'推荐入场检查：候选={len(active)} 可交互={interactive} 允许入场={allow_entry} 套路切换={follow_changed}')
             if fixed and interactive and allow_entry:
                 self.entry_items.update(item for item in active.values()
-                                        if item not in self.delivered and (not follow_changed or item[3] != 'win'))
-                if active and (not follow_changed or self.entry_items):
+                                        if item not in self.delivered and item != stale_win
+                                        and (not follow_changed or item[3] != 'win'))
+                if active and (not follow_changed or any(item[3] != 'win' for item in active.values())):
                     self.pending_initial_entry = False
                     self.log(f'推荐入场已准许：候选={len(active)} 入场={len(self.entry_items)}')
         elif fixed:
@@ -817,8 +865,9 @@ class ChoiceLights:
             if interactive and allow_entry:
                 if self.pending_initial_entry and active:
                     self.entry_items.update(item for item in active.values()
-                                            if item not in self.delivered and (not self.pending_follow_change or item[3] != 'win'))
-                    if not self.pending_follow_change or self.entry_items:
+                                            if item not in self.delivered and item != stale_win
+                                            and (not self.pending_follow_change or item[3] != 'win'))
+                    if not self.pending_follow_change or any(item[3] != 'win' for item in active.values()):
                         self.pending_initial_entry = False
                         self.log(f'推荐入场已准许：候选={len(active)} 入场={len(self.entry_items)}')
                 else:
@@ -844,6 +893,22 @@ class ChoiceLights:
                         self.audio.stop()
                 else:
                     self.audio.stop()
+        # Only the first admitted winner of a confirmed hand can be upgraded.
+        # Losing live state after a genuine match never opens a second chance.
+        if (new_visit or not same_offer or not interactive or not allow_entry
+                or instant or pause_expired):
+            self.deferred_win = None
+        if (fixed and initial and offer_key is not None and route_ready is False
+                and interactive and allow_entry and not instant and not pause_expired):
+            self.deferred_win = next((item for item in self.entry_items if item[3] == 'win'), None)
+        if self.deferred_win:
+            winner = self.deferred_win
+            current = active.get(winner[0])
+            if route_ready is True and current == (*winner[:3], 'both'):
+                self.entry_items.add(current)
+                self.sounded.discard(current[1])
+            if route_ready is True or current != winner:
+                self.deferred_win = None
         if new_visit or not interactive or not sound or not active or (fixed and not allow_entry):
             self.audio.stop()
         else:
@@ -858,6 +923,8 @@ class ChoiceLights:
             # advances and keep prewarm's full group intact for the next deal.
             if len(self.entry_items) < len(active):
                 entry_slots = frozenset(item[0] for item in self.entry_items)
+        badge_slots = (layout.get('routeBadgeCenters') or ()
+                       if fixed and interactive and allow_entry and effect_mode == 'full' else ())
         for i, glow in enumerate(self.slots):
             item = active.get(i)
             if not item:
@@ -867,6 +934,9 @@ class ChoiceLights:
             rank = (row['rank'],row['total']) if row.get('ranked') and (not fixed or row.get('measured')) else None
             can_enter = not fixed or item in self.entry_items
             glow.entry_slots = entry_slots
+            glow.badge_slots = badge_slots if can_enter else ()
+            if i not in glow.badge_slots:
+                glow.badge_frame = None
             if effect_mode == 'off':
                 glow.hide()
                 entering = False
@@ -986,6 +1056,7 @@ class ChoiceLights:
     def hide(self):
         self._drop_pending()
         self.audio.stop()
+        self.deferred_win = None
         self.layout_pause_at = None
         self._clear_detection_pause()
         self.entry_items.clear()

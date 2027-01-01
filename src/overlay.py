@@ -35,6 +35,7 @@ try:
 except Exception:
     pass
 
+import cv2
 import mss
 from runtime_paths import node_executable
 
@@ -57,6 +58,8 @@ from choice_glow_hud import (ChoiceLights, PRESENT_FRAME_SECONDS, PRESENT_IDLE_S
                              recommendations as glow_recommendations, same_confirmed_layout_hand)
 from choice_hover import ChoiceHover, game_cursor, hovered_card, surface as hover_surface
 from choice_results import current_offer
+from game_playbook import other_core_hits
+from route_hit_glow import RouteHitGlow
 from loading_card_readings import LoadingReadings
 from game_status_badge import GameStatusBadge
 
@@ -390,6 +393,8 @@ class Shower:
         self.choice_layout_key = None
         self.measured_choice = None
         self.choice_glow = ChoiceLights(log)
+        self.route_light = RouteHitGlow(log, report=log)
+        self.route_hits = {}
         self.choice_hover = ChoiceHover(log)
         self.choice_glow_input = None
         self.guide_probe_key = None
@@ -579,7 +584,7 @@ class Shower:
         width, height = panel_design.layout_spec(state, event)
         return self.scale(height, width,state)
 
-    def show(self, ev, *, retry_footer=False, resume_choice_entry=False, retry_only=False):
+    def show(self, ev, *, retry_footer=False, resume_choice_entry=False, retry_only=False, route_hits=None):
         if not self.owner_visible():
             return False
         p = self.panel_for()
@@ -609,6 +614,8 @@ class Shower:
                 previous = self.choice_probe if same_cards else None
                 geometry_key = (ev.get('offerId'), p.target_hwnd, tuple(p.target_rect), count)
                 if previous is None:
+                    if getattr(self, 'route_light', None):
+                        self.route_light.hide()
                     if not resume_choice_entry:
                         if self.mode == 'pick' and same_confirmed_layout_hand(self.choice_layout_key, key):
                             self.choice_glow.keep_during_layout()
@@ -662,9 +669,11 @@ class Shower:
                     self.inline_placed = was_placed
                     return True
                 p.inline_anchor=None
-                if layout and self.choice_detail_lane == 'below':
-                    layout=choice_layout.detail_layout(layout)
-                elif self.choice_detail_lane == 'blocked':
+                # Keep choice_probe intact so dismissal restores the measured layout.
+                self.route_hits = {}
+                if layout:
+                    layout.pop('routeBadgeCenters', None)
+                if self.choice_detail_lane:
                     layout=None
                 if observed and layout and layout.get('bands'):
                     bands = [band if row['id'] is not None else None for band, row in zip(layout['bands'], rows)]
@@ -674,10 +683,9 @@ class Shower:
                 if layout and self.owner_visible():
                     if layout.get('bands'):
                         with METRICS.span('inline_render'):
-                            if self.choice_detail_lane:
-                                image,anchor=choice_layout.render(ev,layout)
-                            else:
-                                image,anchor=choice_layout.render_presets(layout,rows,style,rank_above=True)
+                            image,anchor=choice_layout.render_presets(layout,rows,style,rank_above=True)
+                            if route_hits:
+                                image, anchor = self.add_route_badges(layout, rows, route_hits, image, anchor)
                         if mini is None:
                             mini=Panel(p.mon,log_path=SELFCHECK_LOG)
                             self.comparison_panel=mini
@@ -691,7 +699,7 @@ class Shower:
                         del image
                     elif mini:
                         mini.hide()
-                    ranks = None if self.choice_detail_lane else choice_layout.render_ranks(layout, rows)
+                    ranks = choice_layout.render_ranks(layout, rows)
                     if ranks:
                         digits, p.inline_anchor = ranks
                         p.view_kind = 'choice-ranks'
@@ -755,6 +763,26 @@ class Shower:
         self.mode='draft'
         self.refresh_draft(force=True)
         return True
+
+    def add_route_badges(self, layout, rows, hits, image, anchor):
+        # Use the existing row render, capture and passive window. A failed
+        # decorative draw must never prevent the statistics from appearing.
+        confirmed = {i: group for i, group in hits.items()
+                     if 0 <= i < len(rows) and group and rows[i].get('id') == group[0]['cardId']}
+        try:
+            from route_badge import render_badges
+            with METRICS.span('route_badges'):
+                rendered = render_badges(layout, rows, confirmed, image, anchor)
+            centers = layout.get('routeBadgeCenters', {})
+            if centers:
+                self.choice_probe['routeBadgeCenters'] = centers
+                self.route_hits = {i: confirmed[i] for i in centers}
+                log('其他套路核心命中：'+str({i+1: (hits[i][0]['cardId'], [r['id'] for r in hits[i]])
+                                        for i in centers}))
+            return rendered
+        except (ImportError, OSError, ValueError, RuntimeError, KeyError, IndexError, TypeError, cv2.error) as exc:
+            log('跳过套路角标：'+type(exc).__name__)
+            return image, anchor
 
     def hide_draft_right(self):
         panel=getattr(self,'draft_right',None)
@@ -1171,6 +1199,9 @@ class Shower:
         self.choice_detail_lane = None
         self.choice_layout_key = None
         glow = getattr(self, 'choice_glow', None)
+        self.route_hits = {}
+        if getattr(self, 'route_light', None):
+            self.route_light.hide()
         if glow:
             if suspend_choice_entry:
                 glow.suspend_detection(evidence_at=detector_evidence_at)
@@ -1311,6 +1342,8 @@ class Shower:
 
     def suspend_choice_panels(self):
         self.panel.hide()
+        if getattr(self, 'route_light', None):
+            self.route_light.hide()
         self.choice_glow.hide()
         self.choice_hover.hide()
         self.choice_suspended = True
@@ -2013,6 +2046,8 @@ def main():
                           else game_window.resolve(front, tick_started))
             sh.frame_target = target
             focused = bool(target and target == front)
+            if not focused and sh.route_light.active:
+                sh.route_light.hide()
             if (not focused and getattr(sh, 'draft_initial', None)
                     and policy.state.get('state') == 'champ_select'
                     and (policy.state.get('draft') or {}).get('initialSelectionPending')):
@@ -2158,6 +2193,8 @@ def main():
             tab_ready = (settings.tab_strip_enabled and live_route and focused
                          and not policy.suppressed and bool(guide.progress.routes))
             if mode != 'pick':
+                if sh.route_light.active:
+                    sh.route_light.hide()
                 sh.choice_glow.hide()
                 sh.choice_hover.hide()
             if mode != 'loading' and sh.mode == 'loading':
@@ -2254,6 +2291,10 @@ def main():
             geometry=(target[1][2]-target[1][0],target[1][3]-target[1][1],sh.last_idx)
             signature = (mode, scene, policy.revision, hero_id, strategy_version, target[0],geometry,page_index,data_revision(),
                          period_revision(resolve()[3].get('patch')), mode == 'pick' and settings.champion_portrait_on_cards)
+            if mode == 'pick':
+                route_selection = guide.follow_revision, guide.route
+                signature += (route_selection, guide.progress.held,
+                              getattr(guide, '_route_revision', None), policy.window_slots, bool(live_route))
             retry_key=(mode,hero_id,json.dumps((view_offer or {}).get('slots') or [],ensure_ascii=False),target[0],geometry,
                        policy.epoch, (view_offer or {}).get('offerId'), tuple(target[1]))
             if (mode == 'pick' and sh.choice_probe and sh.choice_probe.pop('_footerCleared', False)
@@ -2285,7 +2326,12 @@ def main():
                                                and policy.recommendation_visit.agrees_with_observation(
                                                    event.get('offerId'), event.get('slots') or ()))
                         footer_started = time.monotonic()
+                        route_hits = None
+                        if mode == 'pick' and live_route and policy.native_tracking:
+                            route_hits = other_core_hits(hero_id, event, policy.window_slots,
+                                                         guide.progress.routes, guide.route, guide.progress.held)
                         shown = sh.show(event, retry_footer=frame_retry_due, resume_choice_entry=resume_choice_entry,
+                                        route_hits=route_hits,
                                         retry_only=frame_retry_due and signature == last_signature
                                         and not sh.choice_redraw and not focus_returned)
                 else:
@@ -2338,7 +2384,7 @@ def main():
             if (mode == 'pick' and current_pick and focused and not sh.choice_suspended
                     and sh.dismissed_views.get('inline') != sh.visit and (not getattr(sh, "inline_placed", False)
                     or not getattr(sh.comparison_panel, "visible", False))
-                    and sh.choice_detail_lane != "blocked" and policy.native_tracking and any(policy.window_slots)):
+                    and not sh.choice_detail_lane and policy.native_tracking and any(policy.window_slots)):
                 loop_progress.expect(7, (policy.epoch, policy.offer_id, policy.window_slots))
             layout = sh.choice_probe or {}
             if (mode=='pick' and current_pick and sh.mode=='pick' and not sh.choice_suspended
@@ -2350,9 +2396,11 @@ def main():
                     target[0], policy.state.get('heroId'), offer, rows, policy.window_slots,
                     evidence_time=policy.window_at, evidence_complete=policy.choice_evidence_complete)
                 choices = glow_recommendations(dict(offer, guideHeld=tuple(guide.progress.held)),
-                                               rows, policy.window_slots, guide.followed, style=CLIP_STYLE)
+                                               rows, policy.window_slots, guide.route, style=CLIP_STYLE,
+                                               live_routes=guide.progress.routes if live_route and policy.native_tracking else None)
                 # The detector keeps the offer across individual rerolls. A new
-                # match, recovery, owner, batch or follow choice must re-arm it.
+                # match, recovery, owner or batch must re-arm it. A follow
+                # change only rearms a newly matching recommendation.
                 offer_key = ((policy.live_session, policy.live_recovery, policy.epoch, policy.offer_id,
                               target[0], policy.state.get('heroId'), policy.choice_kind,
                               len(policy.window_slots), guide.follow_revision, settings.choice_effect_mode)
@@ -2378,30 +2426,50 @@ def main():
                     sh.choice_glow.keep_text_above(p,sh.comparison_panel,guide.panel)
                 if offer_visit is not None:
                     visit = (offer_visit, guide.follow_revision)
+                    # Only confirmed native titles can await a missing live
+                    # guide. Never upgrade a provisional rim or a stale layout.
+                    route_ready = None
+                    if (policy.native_tracking and policy.choice_evidence_complete
+                            and offer.get('choiceComplete') and signature == last_signature
+                            and (guide.follow_revision, guide.route) == route_selection):
+                        route_ready = bool(live_route and guide.progress.routes)
                     with METRICS.span('choice_light_presentation'):
                         sh.choice_glow.show(p, layout, selected, visit, rows, interactive=focused,
                                             style=CLIP_STYLE, sound=settings.recommendation_sound,
                                             effect_mode=settings.choice_effect_mode, volume=settings.recommendation_volume,
-                                            offer_key=offer_key)
+                                            offer_key=offer_key, route_ready=route_ready)
                         sh.choice_glow.keep_text_above(p,sh.comparison_panel,guide.panel)
                         if focused:
                             guide.update_pick_sparks(visit)
                 elif not selected:
                     sh.choice_glow.hide()
+                if (focused and offer_visit is not None and sh.inline_placed
+                        and sh.comparison_panel and sh.comparison_panel.visible
+                        and policy.choice_evidence_complete and signature == last_signature
+                        and (guide.follow_revision, guide.route) == route_selection):
+                    sh.route_light.sync(sh.comparison_panel, target[1], layout, sh.route_hits,
+                                        {row[0]: row[3] for row in selected},
+                                        (policy.live_session, policy.live_recovery, policy.epoch, offer.get('offerId')),
+                                        time.monotonic(), allow_entry=settings.choice_effect_mode == 'full',
+                                        lights=sh.choice_glow.slots)
+                elif sh.route_light.active:
+                    sh.route_light.hide()
                 if settings.card_hover_blue_edge and focused:
                     hover_visit = (policy.epoch, offer.get('offerId'), tuple(tuple(slot) for slot in policy.window_slots))
                     lit_cards = () if settings.choice_effect_mode == 'off' else selected
                     sh.choice_hover.update(p, layout['frames'], hover_visit, lit_cards, tick_started)
             else:
+                if sh.route_light.active:
+                    sh.route_light.hide()
                 sh.choice_glow.hide()
                 sh.choice_hover.hide()
             hover_tracking = mode == 'pick' and focused and settings.card_hover_blue_edge
             banner_tracking = mode == 'pick' and focused and guide._pick_sparks is not None
-            if mode == 'pick' and (hover_tracking or banner_tracking or any(
+            if mode == 'pick' and (hover_tracking or banner_tracking or sh.route_light.active or any(
                     glow.drawn or glow.playing or glow.idle_playing for glow in sh.choice_glow.slots)):
                 # Rendering and the Win32 upload are part of the frame budget.
                 frame_budget = .08
-                if focused and any(glow.playing for glow in sh.choice_glow.slots):
+                if focused and (sh.route_light.active or any(glow.playing for glow in sh.choice_glow.slots)):
                     frame_budget = PRESENT_FRAME_SECONDS
                 elif focused and any(glow.idle_playing for glow in sh.choice_glow.slots):
                     frame_budget = PRESENT_IDLE_SECONDS
@@ -2437,6 +2505,7 @@ def main():
         sh.hide()
         sh.close_capture()
         sh.choice_glow.close()
+        sh.route_light.close()
         sh.choice_hover.close()
         sh.loading_readings.close()
         if getattr(sh, 'draft_initial', None):

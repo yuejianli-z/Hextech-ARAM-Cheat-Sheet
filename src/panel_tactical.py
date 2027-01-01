@@ -373,7 +373,6 @@ def draw_card_stats(c,row,y):
         c.text(180-c.text_width(caption,15)/2,y+86,caption,15,MUTED)
         return
 
-    # The native detail popup leaves only the bottom 55 px of this row visible.
     ability=(row.get('choiceContext') or {}).get('abilityKey')
     main=str(int(row['rank'])) if row['ranked'] else ability or '—'
     denominator='/ '+str(int(row['total'])) if row['ranked'] else ''

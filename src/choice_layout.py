@@ -156,7 +156,8 @@ def capture_card_sample(capture, rect, count):
     frames = [tuple(round(v*scale) for v in box) for box in boxes]
     left, right = _detail_range(size[0], frames)
     top = int(next(_rail_regions(boxes[0]))[1]*scale) - 8
-    bottom = round(size[1]*.757) + 1
+    # All live footer checks stop at the card edge, above the reroll buttons.
+    bottom = frames[0][1] + frames[0][3]
     w, h = right-left, bottom-top
     shot = capture.grab(dict(left=l+left, top=t+top, width=w, height=h))
     raw = getattr(shot, 'raw', None)
@@ -1056,18 +1057,13 @@ def _detail_y(frames):
 
 
 def detail_lane(size,frames,read_line):
-    """A few horizontal scanlines suffice. All coordinates are viewport-local."""
-    width,height=size
-    x,y,w,h=frames[0]
-    left,right=_detail_range(width,frames)
-    def covered(yy):
-        return detail_span(read_line(left,yy,right),w) is not None
-    if not any(covered(yy) for yy in (_detail_y(frames), y+round(h*.94), y+round(h*.70))):
-        return None
-    # Keep the numbers under their respective cards, in the gap between the
-    # reroll buttons and the central choice button. A taller detail can cover
-    # that gap too, so wait for the tooltip to clear.
-    return 'blocked' if any(covered(round(height*f)) for f in (.733,.745,.757)) else 'below'
+    """Hide the row while a native tooltip overlaps the cards."""
+    _,y,w,h=frames[0]
+    left,right=_detail_range(size[0],frames)
+    for yy in (_detail_y(frames), y+round(h*.94), y+round(h*.70)):
+        if detail_span(read_line(left,yy,right),w) is not None:
+            return 'blocked'
+    return None
 
 
 def shared_footer_witness(layout):
@@ -1124,18 +1120,6 @@ def captured_detail_lane(capture, rect, frames, witness=None):
         except (OSError, ValueError, RuntimeError, ScreenShotError):
             pass  # Keep the successful card-visibility result.
     return lane, bool(cleared and lane is None)
-
-
-def detail_layout(layout):
-    _,height=layout['frameSize']
-    top=round(height*.735)
-    h=max(12,round(height*.023))
-    bands=[]
-    for x,_,w,_ in layout['frames']:
-        width=min(round(w*.78),round(h*329/55))
-        left=x+(w-width)//2
-        bands.append((left,top,left+width,top+h))
-    return dict(layout,bands=bands,detailLane='below')
 
 
 def embedded(event,scale=1):
@@ -1204,13 +1188,10 @@ def render(event,layout,reference=None,embedded_reference=None):
         if box is None:continue
         bw,bh=box[2]-box[0],box[3]-box[1]
         sy=177+index*136
-        cropped=bool(layout.get('detailLane'))
-        strip=reference.crop(tuple(round(v*source_scale) for v in (16,sy+(67 if cropped else 0),345,sy+(122 if cropped else 123))))
+        strip=reference.crop(tuple(round(v*source_scale) for v in (16,sy,345,sy+123)))
         height=round(bw*strip.height/strip.width)
         if height>bh+1:raise ValueError('The card statistics do not fit this space')
         strip=strip.resize((bw,height),Image.Resampling.LANCZOS)
         at=(box[0]-left,box[3]-top-height)
-        if cropped:
-            combined.paste((7,18,23,237),(at[0],at[1],at[0]+bw,at[1]+height))
         combined.alpha_composite(strip,at)
     return combined,(left,top)
