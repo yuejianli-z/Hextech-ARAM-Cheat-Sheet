@@ -1,5 +1,9 @@
 # 玩家数据自动发布
 
+[项目首页](../README.md) · [使用指南](../docs/guide.md#更新与排查) · [English](#english)
+
+**玩家只需下载 [HextechAssistant-0.2.46.exe](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.46/HextechAssistant-0.2.46.exe)。** 游戏数据由助手在空闲时同步。打开「启动与诊断 → 数据更新」可查看当前统计批次、截止时间与最近 50 条同步结果。下文面向维护者。
+
 GitHub Actions 的 [Refresh player statistics](../.github/workflows/refresh-data.yml) 每小时第 17 分钟尝试运行。它读取 [AramHex 常规模式统计](https://github.com/czgreat/aramhex-data/blob/main/latest.json)和 [CommunityDragon](https://raw.communitydragon.org/) 同版本游戏资料。无需作者电脑在线。定时运行、上游出数和客户端下载均有延迟。
 
 ## 两个入口
@@ -23,15 +27,28 @@ GitHub Actions 的 [Refresh player statistics](../.github/workflows/refresh-data
 
 ## 演练
 
-在 Actions 手动运行时默认勾选 check_only，仅验证。取消勾选可发布更新。可填与源码对应的单个 release_tag，例如 v0.1.88，增加真实客户端演练。任务优先下载标签对应的 `HextechAssistant-0.1.88.exe`。历史发行页缺少带版本号的附件时，才查找 `HextechAssistant.exe`。它从发布 EXE 提取数据与图标，核对更新模块，验证激活、重复检查、对局内延后、损坏保留和公开下载。它不会启动 Windows 程序。旧版协议由独立离线测试覆盖。
+在 Actions 手动运行时默认勾选 `check_only`，仅验证。取消勾选可发布更新。可填与源码对应的单个 `release_tag`，例如 `v0.2.46`，增加真实客户端演练。任务优先下载标签对应的 `HextechAssistant-0.2.46.exe`。历史发行页缺少带版本号的附件时，才查找 `HextechAssistant.exe`。它从发布 EXE 提取数据与图标，核对更新模块，验证激活、重复检查、对局内延后、损坏保留和公开下载。它不会启动 Windows 程序。旧版协议由独立离线测试覆盖。
 
-本地从源码根目录运行，使用 Python 3.14 和 Pillow 12.2.0，../feed 为 data 分支的独立检出。前两条使用临时目录离线演练，后两条联网只读核验。均不会推送。
+下方命令在源码根目录运行，使用 Python 3.14 和 Pillow 12.2.0，`../feed` 为 data 分支的独立检出。前两条使用临时目录离线演练，后两条联网只读核验。最后一条需要先将匹配版本的 EXE 放在源码目录的上一级。四条命令都不会推送。
 
 ```sh
 python -B cloud/exercise.py --feed ../feed
 python -B cloud/test_publish.py --feed ../feed
 python -B cloud/refresh.py --feed ../feed --check
-python -B cloud/exercise.py --feed ../feed --live --exe ../HextechAssistant-0.1.88.exe
+python -B cloud/exercise.py --feed ../feed --live --exe ../HextechAssistant-0.2.46.exe
 ```
 
 工作流依赖已审核的旧版种子。保留 data 分支的 .gitattributes 以避免换行变化。若仓库定时任务停用，需要在 Actions 里恢复。详见 [GitHub 定时任务说明](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)。
+
+## English
+
+[Project overview](../docs/README.en.md) · [Update help](../docs/guide.en.md#updates-and-troubleshooting) · [Data sources](data-source.md)
+
+**Players only need [HextechAssistant-0.2.46.exe](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.46/HextechAssistant-0.2.46.exe).** The app checks for new data while idle. See 启动与诊断 → 数据更新 for the active batch, cutoff time and the last 50 local sync results.
+
+[Refresh player statistics](../.github/workflows/refresh-data.yml) is scheduled for minute 17 of each hour. It checks regular-mode statistics from [AramHex](https://github.com/czgreat/aramhex-data/blob/main/latest.json) against version-matched [CommunityDragon](https://raw.communitydragon.org/) resources. Source updates, scheduled runs and client downloads can all be delayed.
+
+- Clients from 0.1.87 onward read `latest-v2.json` for verified statistics, resources and available guide attachments. Older versions use `latest.json`, which stays at the last compatible batch when the card pool changes.
+- The workflow validates patch, reporting window, source, checksums, totals and game IDs. Missing or retired entries are excluded from recommendations. It rechecks upstream before committing the affected feeds and source credits together to the `data` branch.
+- The client waits for an idle period to activate a verified snapshot. Cache cleanup retains the current, previous and pending batches. Personal build files stay intact.
+- For a manual check, leave `check_only` selected. Clearing it allows publishing. Set `release_tag` to a matching tag such as `v0.2.46` to rehearse a client update. The test reads the package without launching the Windows app. The four commands above run from the source root using Python 3.14 and Pillow 12.2.0, with the data branch checked out at `../feed`. The first two are offline. The last two use the network in read-only mode.
