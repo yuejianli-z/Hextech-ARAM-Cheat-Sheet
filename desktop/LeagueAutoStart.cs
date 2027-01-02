@@ -459,6 +459,27 @@ internal static partial class LeagueAutoStart {
         }
     }
 
+    // A stale PID may now belong to a protected system process. A snapshot can
+    // rule out Python but must never authorize sending STOP to any process.
+    internal static bool SnapshotExcludesSupervisor(int pid) {
+        IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
+        if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1)) return false;
+        try {
+            var entry = new ProcessEntry { size = (uint)Marshal.SizeOf(typeof(ProcessEntry)) };
+            if (!Process32FirstW(snapshot, ref entry)) return false;
+            do {
+                if (entry.pid != (uint)pid) continue;
+                string image=entry.image;
+                return !String.IsNullOrWhiteSpace(image) && image.Length<259
+                    && !String.Equals(image,"python.exe",StringComparison.OrdinalIgnoreCase)
+                    && !String.Equals(image,"pythonw.exe",StringComparison.OrdinalIgnoreCase)
+                    && !String.Equals(image,"python",StringComparison.OrdinalIgnoreCase)
+                    && !String.Equals(image,"pythonw",StringComparison.OrdinalIgnoreCase);
+            } while (Process32NextW(snapshot, ref entry));
+            return false;
+        } finally { CloseHandle(snapshot); }
+    }
+
     internal static bool ReadLeagueProcesses(uint session, int trackedMain, List<string> images, out LeagueProcesses processes) {
         processes = new LeagueProcesses();
         IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);

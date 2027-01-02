@@ -143,15 +143,29 @@ def _label(title, scale, edge, clear, tier=None):
     def px(n):
         return round(n*scale)
 
-    halves = _split(title)
-    candidates = [((title,), px(size), 36) for size in (24, 22)]
-    if all(halves):
-        heights = (48, 44, 42) if scale <= .51 else (48, 44)
-        candidates.extend((halves, max(10, px(18)), h) for h in heights)
+    clean = ''.join(title.replace('·', '').split())
+    if not clean:
+        return
+    candidates = []
+    if len(title) <= 48:
+        candidates.extend(((title,), px(size), 36) for size in (24, 22))
+    heights = (48, 44, 42, 40) if scale <= .51 else (48, 44)
+    def double(text):
+        halves = _split(text)
+        if all(halves):
+            candidates.extend((halves, max(10, px(18)), h) for h in heights)
+    if len(clean) <= 48:
+        double(clean)
+    # Bound raster work for imported titles. Keep both rows balanced.
+    for count in (14, 12, 10, 8, 6):
+        if len(clean) > count:
+            double(clean[:count-1] + '…')
+    rooms = {}
     for lines, size, h in candidates:
         glyphs = _lettering(lines, size)
         height = px(h)
-        if height < len(lines)*max(g.height for g in glyphs)+1:
+        # The narrowest 1080p case uses the 4x ink fit in _paint_label.
+        if h != 40 and height < len(lines)*max(g.height for g in glyphs)+1:
             continue
         ink = max(g.width for g in glyphs)
         minimum = ink + px(10)
@@ -161,9 +175,19 @@ def _label(title, scale, edge, clear, tier=None):
             # At 1080p some compact PT columns have two rows of faint
             # antialiasing below the letters. Fit the plate below both of them.
             narrow = len(lines) == 2 and h <= 44 and scale <= .51
-            for y in range(938, (1001 if narrow else 999)-h, 2):
+            # Keep clear of the y=999 bevel even after independent pixel rounding.
+            if len(lines) == 1:
+                positions = range(952, 937, -1)
+            else:
+                positions = (*range(944, 937, -2), *range(946, 999-h, 2))
+            for y in positions:
                 top = px(y)
-                room = clear(top, height, right, narrow)
+                if top + height >= px(999):
+                    continue
+                key = top, height, right, narrow
+                if key not in rooms:
+                    rooms[key] = clear(*key)
+                room = rooms[key]
                 if room >= minimum:
                     width = min(px(144), room, ink+px(16))
                     return right-width, top, _tag(lines, width, height, size, tier)

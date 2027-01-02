@@ -1675,7 +1675,7 @@ def _manual_input(guide, window, receiver, game, key_state, tab, entry, *, tab_s
     else:
         poll = key_state
         def key_state(key):
-            value = poll(key)
+            value = poll(_manual_hold.book_vk if key == BOOK_KEY else key)
             if key == BOOK_KEY:
                 if value & 0x8000:
                     _manual_hold.poll_hits += 1
@@ -1979,6 +1979,7 @@ def main():
             if now >= next_settings_check:
                 next_settings_check = now + 1
                 settings = sh.settings = read_game_settings(settings_path)
+                _manual_hold.set_book_key(settings.book_key, guide.book)
                 guide.apply_settings(settings)
                 if not settings.loading_stats_enabled and sh.loading_event:
                     sh.clear_loading()

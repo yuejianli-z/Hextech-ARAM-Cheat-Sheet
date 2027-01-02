@@ -162,7 +162,7 @@ int playbook(const wchar_t* command) {
     if(!channel.value || !wake.value) return 4;
     // Two aligned words in the parent's per-launch page. Request: game PID
     // and liveness. Reply: game PID, sample time and allowed hold/release.
-    auto data=static_cast<volatile LONG64*>(MapViewOfFile(channel.value,FILE_MAP_READ|FILE_MAP_WRITE,0,0,16));
+    auto data=static_cast<volatile LONG64*>(MapViewOfFile(channel.value,FILE_MAP_READ|FILE_MAP_WRITE,0,0,24));
     if(!data) return 5;
     // Signal only after elevation, user/session and both IPC checks succeeded.
     // With an earlier parent the optional status event is absent.
@@ -198,7 +198,12 @@ int playbook(const wchar_t* command) {
             delay=INFINITE;
             continue;
         }
-        bool wave=held(VK_OEM_3);
+        // The desktop publishes one validated preference after saving settings.
+        LONG key=*reinterpret_cast<volatile LONG*>(data+2);
+        bool allowed=(key>=0x41 && key<=0x5A) || (key>=0x30 && key<=0x39) ||
+            (key>=0x70 && key<=0x7B) || (key>=0xBA && key<=0xC0) ||
+            (key>=0xDB && key<=0xDE) || key==0xE2;
+        bool wave=allowed && held(key);
         if(!wave) blocked=false;
         else if(held(VK_CONTROL)||held(VK_MENU)||held(VK_LWIN)||held(VK_RWIN)||held(VK_ESCAPE)) blocked=true;
         bool current=wave && !blocked && ownerIs(pid);

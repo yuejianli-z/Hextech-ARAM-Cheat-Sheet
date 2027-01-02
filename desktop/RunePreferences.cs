@@ -22,7 +22,49 @@ internal sealed partial class LeagueSkin {
         Text("ConfirmedHero").Text=String.IsNullOrWhiteSpace(hero)?"":"当前英雄   "+hero;
         VisibleIf("ConfirmedHero",!String.IsNullOrWhiteSpace(hero));
     }
+    bool recordingBookKey;
+    int currentBookKey=ShortcutSettings.DefaultBookKey;
+    static string BookKeyLabel(int key) {
+        if(key>=0x70 && key<=0x7B) return "F"+(key-0x6F);
+        if(key>=0xBA && key<=0xC0) return ";=,-./~"[key-0xBA].ToString();
+        if(key>=0xDB && key<=0xDE) return "[\\]'"[key-0xDB].ToString();
+        return key==0xE2 ? "OEM 102" : ((char)key).ToString();
+    }
+    void DrawBookKey() {
+        Button("BookKeyButton").Content=recordingBookKey?"请按键":BookKeyLabel(currentBookKey);
+        Button("ResetBookKey").IsEnabled=currentBookKey!=ShortcutSettings.DefaultBookKey;
+        Text("BookKeyHint").Text=recordingBookKey?"按一个字母、数字、标点或 F1–F12，按 Esc 取消。":
+            currentBookKey==ShortcutSettings.DefaultBookKey?"松开按键收起，点击右侧圆标可固定手册。":
+            "游戏也会收到这个按键，请避开已绑定的操作。点击右侧圆标可固定手册。";
+    }
+    void BindBookKey() {
+        var button=Button("BookKeyButton");
+        Action cancel=delegate {recordingBookKey=false; DrawBookKey();};
+        button.Click+=delegate {
+            recordingBookKey=!recordingBookKey && button.Focus();
+            DrawBookKey();
+        };
+        button.LostKeyboardFocus+=delegate {if(recordingBookKey) cancel();};
+        button.IsVisibleChanged+=delegate {if(recordingBookKey && !button.IsVisible) cancel();};
+        button.PreviewKeyDown+=(sender,e)=>{
+            if(!recordingBookKey) return;
+            if(e.KeyboardDevice.Modifiers!=System.Windows.Input.ModifierKeys.None) {cancel();return;}
+            e.Handled=true;
+            if(e.IsRepeat) return;
+            var key=e.Key==System.Windows.Input.Key.ImeProcessed ? e.ImeProcessedKey : e.Key;
+            if(key==System.Windows.Input.Key.Escape) {cancel();return;}
+            int vk=System.Windows.Input.KeyInterop.VirtualKeyFromKey(key);
+            if(!ShortcutSettings.AllowedBookKey(vk)) {
+                Text("BookKeyHint").Text="这个键不可用，请改按字母、数字、标点或 F1–F12。Esc 取消。";
+                return;
+            }
+            cancel();
+            if(vk!=currentBookKey) Change(s=>s.bookKey=vk);
+        };
+        Button("ResetBookKey").Click+=delegate {cancel();Change(s=>s.bookKey=ShortcutSettings.DefaultBookKey);};
+    }
     void InitialisePages() {
+        BindBookKey();
         NavSettings=Button("NavSettings"); NavLibrary=Button("NavLibrary"); ButtonForData=Button("NavData");
         sectionLinks=new[]{Button("NavDraft"),NavChoiceLight,NavGameBadge};
         NavSettings.Click+=delegate{ ShowPage("draft"); };
@@ -47,7 +89,7 @@ internal sealed partial class LeagueSkin {
         BindSwitch("TabStrip",(s,v)=>s.tab=v);
         BindSwitch("ShopPanel",(s,v)=>s.shop=v);
         Button("ResetDraft").Click+=delegate{ Change(s=>{s.draftRankEnabled=s.team=s.routes=s.loading=true;s.draftRankFrame=false;s.draftRankFrameWidth=2;s.draftTeamOnRows=false;}); };
-        Button("ResetGame").Click+=delegate{ Change(s=>{s.tab=s.shop=true;}); };
+        Button("ResetGame").Click+=delegate{ Change(s=>{s.tab=s.shop=true;s.bookKey=ShortcutSettings.DefaultBookKey;}); };
         Button("ResetChoice").Click+=delegate{ Change(s=>{s.effect="full";s.volume=100;s.recommendationSound=true;s.portraitOnCards=s.hoverBlueEdge=false;}); };
         Button("FxFull").Click+=delegate{ Change(s=>s.effect="full"); };
         Button("FxStatic").Click+=delegate{ Change(s=>s.effect="static"); };
@@ -120,6 +162,8 @@ internal sealed partial class LeagueSkin {
         }
     }
     void PopulatePreferences(ShortcutSettings s,bool error) {
+        currentBookKey=s.bookKey;
+        if(!recordingBookKey) DrawBookKey();
         Check("DraftRank").IsChecked=s.draftRankEnabled;
         Check("DraftTeam").IsChecked=s.team; Check("DraftRoutes").IsChecked=s.routes;
         teamEnabled=s.team;

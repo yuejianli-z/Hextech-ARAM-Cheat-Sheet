@@ -200,14 +200,24 @@ internal sealed partial class LeagueSkin {
         public DateTimeOffset At;
         public string Line { get { return At.ToString("yyyy-MM-dd HH:mm:ss zzz",System.Globalization.CultureInfo.InvariantCulture)+"  "+Code+"  "+Reason; } }
     }
+    static readonly string[] AccessStages={"旧后台检查","旧后台退出请求","运行目录","启动配置","进程组初始化","后台创建","进程组接管","后台执行"};
+    internal static string AccessCode(string stage) {
+        int index=Array.IndexOf(AccessStages,stage);
+        return index<0?"5":"5"+(char)('A'+index);
+    }
     // The log is untrusted, so restore the description from this codebook.
     static string IssueName(string code) {
         if(String.IsNullOrEmpty(code) || code.Length>12)return null;
         int n;
+        if(code.Length==3 && code[0]=='B' && code[1]=='5' && code[2]>='A' && code[2]-'A'<AccessStages.Length)
+            return "Windows 拒绝访问（"+AccessStages[code[2]-'A']+"）";
         if(code[0]=='B' || code[0]=='S') {
             if(!Int32.TryParse(code.Substring(1),System.Globalization.NumberStyles.AllowLeadingSign,
                 System.Globalization.CultureInfo.InvariantCulture,out n) ||
                 (code[0]+n.ToString(System.Globalization.CultureInfo.InvariantCulture))!=code)return null;
+            if(n==225 || n==226)return "安全软件阻止后台启动，请查看保护历史";
+            if(code[0]=='S' && n>=21 && n<=26)
+                return new[]{"另一个助手仍在运行","后台启动锁被占用或无法访问","无法确认旧后台身份","停止标记无法清除","启动记录无法写入","运行目录无法创建"}[n-21];
             return code[0]=='B'?"助手后台启动失败":"助手后台退出";
         }
         if(code.Length!=3 || code[1]<'0' || code[1]>'9' || code[2]<'0' || code[2]>'9')return null;
@@ -223,7 +233,7 @@ internal sealed partial class LeagueSkin {
             case 'O': names=new[]{null,"未安装中文识别","中文识别安装权限不足","中文识别下载中断","中文识别安装失败","语言组件下载受限","需要重启 Windows","中文识别检测失败"};break;
             case 'P': names=new[]{null,"设置保存失败","无法打开语言设置","设置读取失败","个人套路保存失败","卡面设置保存失败","卡面列表读取失败","设置保存冲突"};break;
             case 'E': names=new[]{"环境检查未完成","环境检查超时","检测文件权限不足","检测文件被占用","启动文件缺失","启动被安全软件阻止","磁盘空间不足","检测结果不完整","环境检查失败","检测程序异常","运行组件加载失败","推荐计算自检失败","绘制自检失败","中文识别自检失败"};break;
-            case 'U': names=new[]{null,"检查更新超时","下载更新超时","安全连接失败","版本校验失败","更新文件被阻止","新版启动失败，已回退","版本检查失败","更新未完成","更新目录权限不足","磁盘空间不足","更新文件被占用","等待更新确认","代理要求登录","GitHub 暂时限流","无法解析 GitHub 地址","版本清单格式错误","无法解析代理地址","下载连接中断"};break;
+            case 'U': names=new[]{null,"检查更新超时","下载更新超时","安全连接失败","版本校验失败","更新文件被阻止","新版启动失败，已回退","版本检查失败","更新未完成","更新目录权限不足","磁盘空间不足","更新文件被占用","等待更新确认","代理要求登录","GitHub 暂时限流","无法解析 GitHub 地址","版本清单格式错误","无法解析代理地址","下载连接中断","新版预检失败，尚未切换版本","已取消更新授权"};break;
             default:return null;
         }
         return n<names.Length?names[n]:null;
@@ -263,7 +273,7 @@ internal sealed partial class LeagueSkin {
             (http!="-" && StatusNumber(code,"HTTP "+http)!=http))return null;
         return new Problem {At=at,Code=code,Reason=SummaryText(name,http),Header=Context(fields[5],fields[6],fields[7],fields[8])};
     }
-    static Problem LastReport(string folder) {
+    static Problem LastReport(string folder,bool startupOnly=false) {
         foreach(var file in new[]{"desktop.log","desktop.previous.log"}) {
             try {
                 string path=Path.Combine(folder,file);
@@ -278,7 +288,12 @@ internal sealed partial class LeagueSkin {
                     int seen=0;
                     while((line=reader.ReadLine())!=null) {
                         if((seen+=line.Length+1)>1048576)break;
-                        if(line.Length>63 && line[20]=='d')record=ReadRecord(line)??record;
+                        if(line.Length<=63 || line[20]!='d')continue;
+                        var item=ReadRecord(line);
+                        if(item==null)continue;
+                        if(startupOnly && ("BSEHOWJ".IndexOf(item.Code[0])<0 ||
+                            item.At>DateTimeOffset.Now || DateTimeOffset.Now-item.At>TimeSpan.FromMinutes(4))) continue;
+                        record=item;
                     }
                 }
                 if(record!=null)return record;
@@ -289,7 +304,7 @@ internal sealed partial class LeagueSkin {
     readonly System.Collections.Generic.List<string> problemOrder=new System.Collections.Generic.List<string>();
     readonly System.Collections.Generic.Dictionary<string,Problem> problems=new System.Collections.Generic.Dictionary<string,Problem>();
     readonly System.Windows.Threading.DispatcherTimer copyReset=new System.Windows.Threading.DispatcherTimer {Interval=TimeSpan.FromSeconds(3)};
-    Problem previous;
+    Problem previous, rollbackCause;
     void InitReports() {
         copyReset.Tick+=delegate { copyReset.Stop(); RenderReports(); };
         Button("CopyReport").Click+=CopyReport;
@@ -298,12 +313,16 @@ internal sealed partial class LeagueSkin {
         if(previous!=null)return;
         var dispatcher=View.Dispatcher;
         System.Threading.Tasks.Task.Run(delegate {
-            var saved=LastReport(Program.Output);
+            var saved=LastReport(Program.Output,Program.RolledBack);
             if(saved!=null && !dispatcher.HasShutdownStarted)
                 dispatcher.BeginInvoke(new Action(delegate { RestoreReport(saved); }));
         });
     }
     void RestoreReport(Problem saved) {
+        if(Program.RolledBack && saved!=null) {
+            rollbackCause=saved;
+            if(previous!=null)return;
+        }
         if(previous!=null || saved==null)return;
         previous=saved;
         RenderReports();
@@ -350,6 +369,10 @@ internal sealed partial class LeagueSkin {
             }
         }
         else foreach(var key in problemOrder)lines.Add(problems[key].Line);
+        if(rollbackCause!=null && rollbackCause!=previous) {
+            lines.Add("回退前近期记录  "+rollbackCause.Header);
+            lines.Add(rollbackCause.Line);
+        }
         return String.Join(Environment.NewLine,lines.ToArray());
     }
     void RenderReports() {
@@ -445,6 +468,8 @@ internal sealed partial class LeagueSkin {
         else if(message.Contains("超时"))Report("update",checking?"U01":"U02",checking?"版本检查超时，请稍后重新检查。":"下载超时，已保留当前版本。请稍后重试。");
         else if(message.Contains("安全连接"))Report("update","U03","无法建立安全连接，请检查系统时间和网络。");
         else if(message.Contains("校验") || message.Contains("冲突"))Report("update","U04","版本文件校验失败，已停止更新。请重新检查版本。");
+        else if(message.Contains("取消更新授权"))Report("update","U20",message);
+        else if(message.Contains("新版预检失败"))Report("update","U19",message);
         else if(message.Contains("已恢复"))Report("update","U06","新版启动失败，已回到原版本。");
         else {
             var match=System.Text.RegularExpressions.Regex.Match(message,@"\bHTTP\s+([1-5]\d\d)\b");
@@ -855,7 +880,7 @@ internal sealed partial class LeagueSkin {
             case PlaybookReader.Access.Reader:
                 title="仅按键检测"; detail="仅按键检测已授权。主程序仍可能读不到客户端信息。"; break;
             case PlaybookReader.Access.Pending:
-                title="等待授权"; detail="正在申请管理员权限，用于检测游戏中的波浪键（~）。"; break;
+                title="等待授权"; detail="正在申请管理员权限，用于检测游戏中的手册按键。"; break;
             case PlaybookReader.Access.Cancelled:
                 title="普通权限"; detail="已取消授权。选人信息可能受限，可点圆标打开玩法盘。"; break;
             case PlaybookReader.Access.ConsentFailed:
@@ -863,7 +888,7 @@ internal sealed partial class LeagueSkin {
             case PlaybookReader.Access.Failed:
                 title="普通权限"; detail="按键检测程序未能启动或已退出。可点右侧圆标打开玩法盘。"; break;
             case PlaybookReader.Access.Standard:
-                title="普通权限"; detail="助手以普通权限运行。选人信息和波浪键可能受限。"; break;
+                title="普通权限"; detail="助手以普通权限运行。选人信息和手册按键可能受限。"; break;
             default:
                 title="检测中"; detail="正在检查助手的运行权限。"; break;
         }

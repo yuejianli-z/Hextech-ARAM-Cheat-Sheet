@@ -18,6 +18,41 @@ internal static partial class LeagueAutoStart {
         return key!=null && Object.Equals(key.GetValue("Owner"),RemoveOwner)
             && Object.Equals(key.GetValue("DisplayName"),ShortcutName);
     }
+    // Allow retry if the first write was interrupted before DisplayName.
+    static bool CanRegisterRemoval(RegistryKey key) {
+        return OwnedRemoval(key) || (key.SubKeyCount==0 && (key.ValueCount==0 ||
+                (key.ValueCount==1 && Object.Equals(key.GetValue("Owner"),RemoveOwner))));
+    }
+    internal static bool VerifyRemovalEntry() {
+        using (var key=Registry.CurrentUser.OpenSubKey(RemoveKey)) return CurrentRemoval(key);
+    }
+    static bool CurrentRemoval(RegistryKey key) {
+        return OwnedRemoval(key) &&
+            Object.Equals(key.GetValue("DisplayVersion"),Path.GetFileName(AppDir)) &&
+            Object.Equals(key.GetValue("InstallLocation"),AppDir) &&
+            Object.Equals(key.GetValue("DisplayIcon"),"\""+Installed+"\",0") &&
+            Object.Equals(key.GetValue("UninstallString"),"\""+Installed+"\" --uninstall") &&
+            Object.Equals(key.GetValue("Publisher"),"B 站 @百香里_") &&
+            Object.Equals(key.GetValue("NoModify"),1) && Object.Equals(key.GetValue("NoRepair"),1);
+    }
+
+    internal static bool EnsureRemovalEntry() {
+        try {
+            using (var guard=new Mutex(false,SettingsMutex)) {
+                if (!Enter(guard,1000)) return false;
+                try {
+                    if (!IsManagedDesktop || NewerInstalled()) return false;
+                    using (var key=Registry.CurrentUser.OpenSubKey(PreferenceKey))
+                        if (key==null || !Object.Equals(key.GetValue(VerifiedDesktop),Path.GetFileName(AppDir))) return false;
+                    RegisterUninstall();
+                    if (VerifyRemovalEntry()) return true;
+                    Program.Log("uninstall entry mismatch, retaining previous version");
+                } finally { guard.ReleaseMutex(); }
+            }
+        } catch(Exception error) { Program.Log("uninstall readback: "+error.Message); }
+        return false;
+    }
+
     // Never publish the download location or an uncommitted staging copy.
     internal static void RegisterUninstall() {
         try {
@@ -30,17 +65,10 @@ internal static partial class LeagueAutoStart {
             string icon="\""+Installed+"\",0";
             const string publisher="B 站 @百香里_";
             using(var old=Registry.CurrentUser.OpenSubKey(RemoveKey)) {
-                if (old!=null && (!OwnedRemoval(old) ||
-                    (Object.Equals(old.GetValue("DisplayVersion"),label) &&
-                     Object.Equals(old.GetValue("UninstallString"),command) &&
-                     Object.Equals(old.GetValue("Publisher"),publisher) &&
-                     Object.Equals(old.GetValue("DisplayIcon"),icon) &&
-                     Object.Equals(old.GetValue("NoModify"),1) &&
-                     Object.Equals(old.GetValue("NoRepair"),1) &&
-                     Object.Equals(old.GetValue("InstallLocation"),AppDir)))) return;
+                if (old!=null && (!CanRegisterRemoval(old) || CurrentRemoval(old))) return;
             }
             using(var key=Registry.CurrentUser.CreateSubKey(RemoveKey)) {
-                if (key.ValueCount!=0 && !OwnedRemoval(key)) return;
+                if (!CanRegisterRemoval(key)) return;
                 key.SetValue("Owner",RemoveOwner);
                 key.SetValue("DisplayName",ShortcutName);
                 key.SetValue("Publisher",publisher);

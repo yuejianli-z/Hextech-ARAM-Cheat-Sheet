@@ -12,7 +12,7 @@ from pick_sparkle import PickSparkle
 from tab_banner import render_tab_banner, tab_banner_area, tab_route_available
 from route_progress import Progress, abbreviated, SWAPS, primary_rune_id
 from shop_dock import render_dock
-from playbook_interaction import BOOK_KEY, GuideInput
+from playbook_interaction import BOOK_KEY, GuideInput, normalize_book_key
 from playbook_manual import render_manual
 from data_snapshot import build_patch, revision
 from shop_probe import locate_shop, shop_lane_box, shop_tooltip
@@ -40,6 +40,7 @@ class GamePreferences(NamedTuple):
     draft_rank_frame: bool = False
     draft_rank_frame_width: int = 2
     draft_team_on_rows: bool = False
+    book_key: int = BOOK_KEY
 
 
 def read_game_settings(path):
@@ -58,6 +59,7 @@ def read_game_settings(path):
     if type(width) is float and 1 <= width <= 5 and width.is_integer():
         width = int(width)
     return GamePreferences(
+        book_key=normalize_book_key(config.get('playbook_key')),
         shift_paging=config.get('playbookShiftArrows') is not False,
         champion_portrait_on_cards=config.get('champion_portrait_on_cards') is True,
         card_hover_blue_edge=config.get('card_hover_blue_edge') is True,

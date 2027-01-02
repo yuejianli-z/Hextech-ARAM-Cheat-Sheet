@@ -33,6 +33,66 @@ class ManualReplay(unittest.TestCase):
         self.t.api.GetRawInputData.side_effect = read
         win.Panel._wndproc(None, 9, win.WM_INPUT, 1, 87)
 
+    def test_custom_key_hot_reload_raw_input_and_pin(self):
+        t = self.t
+        book = t.guide.book
+        self.send()
+        self.assertTrue(t.step())
+        t.hold.set_book_key(0x4B, book)
+        self.send()
+        self.send(vk=0xDE)
+        self.assertFalse(t.step(BOOK_KEY))
+        self.send(scan=0x25, vk=0x4B)
+        self.assertTrue(t.step())
+        t.hold.set_book_key(0x4B, book)
+        self.assertTrue(t.step())
+        self.send(scan=0x25, vk=0x4B, up=True)
+        self.assertFalse(t.step())
+        self.assertTrue(t.step(entry=True))
+        t.hold.set_book_key(BOOK_KEY, book)
+        self.assertTrue(t.step(0x4B))
+        self.assertTrue(book.pinned)
+        self.assertFalse(t.step(BOOK_KEY))
+
+    def test_custom_key_bound_poll_wait_and_foreground(self):
+        t = self.t
+        t.hold.set_book_key(0x4B, t.guide.book)
+        self.assertFalse(t.step(BOOK_KEY))
+        self.assertTrue(t.step(0x4B))
+        self.assertEqual(t.env['key_state'](BOOK_KEY), 0x8000)
+        self.assertFalse(t.step(0x4B, focused=False))
+        self.assertFalse(t.step(0x4B))
+        self.assertFalse(t.step())
+        self.assertTrue(t.step(0x4B))
+        self.assertFalse(t.step())
+
+    def test_custom_key_poll_only_and_modifier(self):
+        t = self.t
+        t.hold.close()
+        t.api.RegisterRawInputDevices.return_value = False
+        t.hold.set_book_key(0x71, t.guide.book)
+        self.assertFalse(t.step(BOOK_KEY))
+        self.assertFalse(t.step(0x71, 0x11))
+        self.assertFalse(t.step())
+        self.assertTrue(t.step(0x71))
+        self.assertFalse(t.step())
+        self.assertFalse(t.step(0x71, tab=True))
+        self.assertTrue(t.step(0x71))
+        self.assertFalse(t.step(0x71, 0x1B))
+
+    def test_key_settings_whitelist(self):
+        from unittest.mock import Mock
+        import json
+        path = Mock()
+        for vk in [0x41, 0x5A, 0x30, 0x39, 0x70, 0x7B, 0xBA, 0xC0, 0xDB, 0xDE, 0xE2, 75.0]:
+            path.read_text.return_value = json.dumps({'playbook_key': vk})
+            self.assertEqual(hud.read_game_settings(path).book_key, int(vk))
+        for vk in [None, False, 'K', '75', 75.2, 9, 27, 0x25, 0x27, 0x11, 0x5B, 0x7C, -1, 255]:
+            path.read_text.return_value = json.dumps({'playbook_key': vk})
+            self.assertEqual(hud.read_game_settings(path).book_key, BOOK_KEY)
+        path.read_text.return_value = '{}'
+        self.assertEqual(hud.read_game_settings(path).book_key, BOOK_KEY)
+
     def test_padded_packet_covers_both_edges(self):
         for padding in (0, 4, 8, 24):
             self.send(extra=padding)

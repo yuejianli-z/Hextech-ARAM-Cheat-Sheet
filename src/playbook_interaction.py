@@ -1,7 +1,19 @@
 """In-game route controls. React to state changes without consuming game keys."""
 
 
+# Stable logical input for GuideInput. Resolve the configured VK at the OS boundary.
 BOOK_KEY = 0xC0
+
+
+def normalize_book_key(value):
+    """Mirror ShortcutSettings. Never alias e.g. Tab, Escape or a modifier."""
+    if type(value) is float and 0 <= value <= 255 and value.is_integer():
+        value = int(value)
+    if type(value) is int and (0x41 <= value <= 0x5A or 0x30 <= value <= 0x39
+                               or 0x70 <= value <= 0x7B or 0xBA <= value <= 0xC0
+                               or 0xDB <= value <= 0xDE or value == 0xE2):
+        return value
+    return BOOK_KEY
 
 
 class GuideInput:

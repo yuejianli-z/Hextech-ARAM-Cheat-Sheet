@@ -819,7 +819,12 @@ SOFTWARE.
          <TextBlock Text="查看与切换" Style="{StaticResource SettingsSection}"/><Border Style="{StaticResource SettingsRule}"/>
         </DockPanel>
         <TextBlock x:Name="GameManualHint" Text="按住 Tab 查看套路，点击名称两侧的箭头或按 ← / → 切换。" Style="{StaticResource SettingsCopy}"/>
-        <TextBlock Text="按住 ~ 查看手册，点击右侧圆标可固定手册。" Style="{StaticResource SettingsCopy}" Margin="0,6,0,0"/>
+        <StackPanel Orientation="Horizontal" Margin="0,10,0,4">
+         <TextBlock Text="按住查看手册" Style="{StaticResource SettingsCopy}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+         <Button x:Name="BookKeyButton" Content="~" Focusable="True" Style="{StaticResource SectionAction}" ToolTip="点击后按一个键，Esc 取消"/>
+         <Button x:Name="ResetBookKey" Content="恢复默认" Style="{StaticResource SectionAction}" Margin="8,0,0,0"/>
+        </StackPanel>
+        <TextBlock x:Name="BookKeyHint" Text="松开按键收起，点击右侧圆标可固定手册。" Style="{StaticResource SettingsCopy}"/>
         <TextBlock x:Name="ShiftPagingHint" Text="选卡或打开商店时，按 Shift + ← / → 切换套路，其他面板同步选中。" Style="{StaticResource SettingsCopy}" Margin="0,6,0,0"/>
        </StackPanel>
 

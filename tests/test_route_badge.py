@@ -59,6 +59,20 @@ class RouteBadges(unittest.TestCase):
                 self.assertEqual(image.getpixel((cx-x, cy-y))[3], 255)
                 self.assertGreater(image.height, footer.height)
 
+    def test_single_and_double_lower_and_collision_fallback(self):
+        for scale in (.5, 2/3, 1):
+            for tier in ('silver', 'gold', 'prismatic'):
+                def clear(*args):
+                    return round(144*scale)
+                one = rb._label('茂凯术师树苗' if scale == 1 else '术师树苗', scale, round(518*scale), clear, tier)
+                two = rb._label('伊泽瑞尔术师低音大招', scale, round(518*scale), clear, tier)
+                self.assertEqual(one[1], round(952*scale))
+                self.assertEqual(two[1], round(944*scale))
+                self.assertEqual(one[2].height, round(36*scale))
+                self.assertGreaterEqual(round(999*scale)-one[1]-one[2].height, int(11*scale))
+        blocked = rb._label('茂凯术师树苗', 1, 518, lambda y, *args: 144 if y <= 942 else 0)
+        self.assertEqual(blocked[1], 942)
+
     def test_single_and_balanced_lines(self):
         self.assertEqual(rb._split(' 灼 烧 ·  转治疗 '), ('灼烧转', '治疗'))
         for room, size in ((144, 24), (123, 22)):
@@ -69,7 +83,7 @@ class RouteBadges(unittest.TestCase):
             self.assertEqual(plate.getpixel((0, 0))[3], 0)
             self.assertLessEqual(plate.width, room)
             self.assertGreaterEqual(x, 360)
-            self.assertLessEqual(y+plate.height, 998)
+            self.assertEqual(y+plate.height, 988)
 
     def test_multiple_deduplicate_rings_and_count_routes(self):
         routes = [match(), match(), match(2), match(3, core=1058)]
@@ -92,6 +106,40 @@ class RouteBadges(unittest.TestCase):
         self.assertEqual(image.getpixel((240, 68)), footer.getpixel((240, 68)))
         self.assertEqual(origin, anchor)
         self.assertEqual(len(tag.call_args.args[0]), 2)
+
+    def test_extra_long_titles_are_bounded_and_balanced(self):
+        for scale in (.5, 2/3, 1):
+            with patch.object(rb, '_tag', wraps=rb._tag) as tag:
+                _, y, plate = rb._label('超长套路名字'*20, scale, round(518*scale),
+                                        lambda *args: round(144*scale))
+            first, second = tag.call_args.args[0]
+            self.assertTrue(second.endswith('…'))
+            self.assertLessEqual(abs(len(first)-len(second)), 1)
+            self.assertLess(y+plate.height, round(999*scale))
+
+    def test_native_copy_and_stats_take_priority_over_label(self):
+        for scale in (.5, 2/3, 1):
+            layout, _, footer, anchor = fixture(scale)
+            rect = layout['frames'][0]
+            x, y, w, h = rect
+            for bottom in range(924, 1001, 2):
+                native = Image.new('RGB', (x+w, y+h))
+                end = y + round(bottom*scale)
+                ImageDraw.Draw(native).rectangle(
+                    (x+round(360*scale), y+round(900*scale), x+round(518*scale), end),
+                    fill='white')
+                for title in ('树苗', '茂凯术师无限树苗', '超长套路名字'*20):
+                    parts = rb._place(rect, title, [match()['core']], footer, anchor, native)
+                    self.assertTrue(parts)
+                    if bottom == 924:
+                        self.assertEqual(len(parts), 2)
+                    if bottom >= 980:
+                        self.assertEqual(len(parts), 1)
+                    if len(parts) == 2:
+                        tx, ty, plate = parts[1]
+                        self.assertGreater(ty, end)
+                        self.assertLess(ty+plate.height, y+round(999*scale))
+                        self.assertLess(tx+plate.width, parts[0][0])
 
     def test_obstructed_label_or_whole_corner(self):
         layout, rows, footer, anchor = fixture()

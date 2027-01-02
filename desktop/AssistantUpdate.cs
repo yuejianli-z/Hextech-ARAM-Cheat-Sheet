@@ -207,8 +207,7 @@ internal static class AssistantUpdate {
         try { return request(address); }
         catch (WebException error) {
             // Only a bare channel negotiation error may use the existing independent HTTPS fallback.
-            if (Terminal(error) && !(error.Status==WebExceptionStatus.SecureChannelFailure &&
-                error.InnerException==null && error.Response==null)) throw;
+            if (Terminal(error) && !BareChannelFailure(error)) throw;
             var http = error.Response as HttpWebResponse;
             if (http != null && http.StatusCode != HttpStatusCode.RequestTimeout &&
                 (int)http.StatusCode < 500) throw;
@@ -298,6 +297,11 @@ internal static class AssistantUpdate {
         return false;
     }
 
+    static bool BareChannelFailure(WebException error) {
+        return error.Status==WebExceptionStatus.SecureChannelFailure &&
+            error.InnerException==null && error.Response==null;
+    }
+
     static bool TryRetryDate(string after, out DateTimeOffset date) {
         return DateTimeOffset.TryParseExact(after.Trim(),"r",System.Globalization.CultureInfo.InvariantCulture,
             System.Globalization.DateTimeStyles.AssumeUniversal,out date);
@@ -307,9 +311,14 @@ internal static class AssistantUpdate {
     // Only short service outages can use the existing bounded retry slots.
     internal static bool RetryDelay(WebException error, int minimum, out int delay) {
         delay=minimum;
+        // A fresh HTTPS connection still uses system trust and TLS policy.
+        if (BareChannelFailure(error)) return true;
         if (Terminal(error)) return false;
         var response=error.Response as HttpWebResponse;
-        if (response==null) return Transient(error);
+        // A temporary GitHub DNS failure can interrupt a resume too.
+        // Keep the existing retry budget and the specific DNS diagnostic on exhaustion.
+        if (response==null) return error.Status==WebExceptionStatus.NameResolutionFailure ||
+            error.Status==WebExceptionStatus.ProxyNameResolutionFailure || Transient(error);
         int code=(int)response.StatusCode;
         if (!(code==408 || code==500 || code==502 || code==503 || code==504)) return false;
         string after=response.Headers["Retry-After"];
@@ -429,7 +438,7 @@ internal static class AssistantUpdate {
             catch (WebException e) {
                 var http = e.Response as HttpWebResponse;
                 limited = http != null && IsLimited(http);
-                if (!retryRaw || (!limited && !Transient(e))) throw;
+                if (!retryRaw || (!limited && !RetryDelay(e,rawDelay,out rawDelay))) throw;
                 if (http != null) http.Close();
             }
             catch (IOException e) { if (!retryRaw || Terminal(e)) throw; }
@@ -626,7 +635,14 @@ internal static partial class PackageDownload {
                 ThreadPool.QueueUserWorkItem(delegate { req.Abort(); });
             });
             token.ThrowIfCancellationRequested();
-            var response = reply.Response = (HttpWebResponse)req.GetResponse();
+            try { reply.Response = (HttpWebResponse)req.GetResponse(); }
+            catch (WebException error) {
+                var refusal = error.Response as HttpWebResponse;
+                if (offset<=0 || refusal==null || (int)refusal.StatusCode!=416 ||
+                    refusal.Headers["Retry-After"]!=null || AssistantUpdate.Terminal(error)) throw;
+                reply.Response = refusal;
+            }
+            var response = reply.Response;
             reply.Status = (int)response.StatusCode;
             reply.Location = response.Headers[HttpResponseHeader.Location];
             reply.Length = response.ContentLength;
@@ -732,7 +748,7 @@ internal static partial class PackageDownload {
                 reply = fetch(uri, token, offset);
                 int code = reply.Status;
                 if (log != null) log("update file " + uri.Host + " HTTP" + code + " " + clock.ElapsedMilliseconds + "ms offset=" + offset);
-                if (code == 200 || code == 206) {
+                if (code == 200 || code == 206 || (offset > 0 && code == 416)) {
                     var body = reply;
                     reply = null;
                     return body;
@@ -783,14 +799,18 @@ internal static partial class PackageDownload {
                             int delay=1000*(attempt+1);
                             try {
                                 using (var reply = OpenBody(uri,file.Position,token,fetch,log)) {
-                                    size = ExpectedSize(reply, file.Position, size);
-                                    if (reply.Status == 200 && file.Position != 0) {
+                                    // Some proxies reject Range outright. Spend the next
+                                    // existing retry on a clean GET with the same pinned digest.
+                                    if (reply.Status != 416) size = ExpectedSize(reply, file.Position, size);
+                                    if ((reply.Status == 200 || reply.Status == 416) && file.Position != 0) {
                                         file.SetLength(0);
                                         file.Position = 0;
                                         hash.Initialize();
                                         if (progress != null) progress(0);
-                                        if (log != null) log("update file full restart");
+                                        if (log != null) log("update file full restart HTTP" + reply.Status);
                                     }
+                                    if (reply.Status == 416)
+                                        throw new Interrupted(new IOException("HTTP 416"));
                                     Copy(reply,file,hash,size,progress,bytes,token);
                                 }
                                 break;

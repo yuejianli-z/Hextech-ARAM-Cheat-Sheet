@@ -369,10 +369,24 @@ class ManualHold:
         self.down = self.released = False
         self.retry_at = 0.
         self.report = None
+        self.book_vk = BOOK_KEY
         self.session = PlaybookSession()
         self.presses = self.frames = self.raw_presses = self.poll_hits = 0
         self.raw_book_key = False
         self._reset_signal()
+
+    def set_book_key(self, vk, book):
+        if self.book_vk == vk:
+            return
+        # Drop stale raw, polled and helper edges without disturbing a pinned
+        # manual, Tab navigation or the existing passive input subscription.
+        self.session.reset()
+        self.session.needs_up = False
+        self.down = self.released = self.raw_book_key = False
+        self._reset_signal()
+        book.previous.discard(BOOK_KEY)
+        book.held = book.deferred = False
+        self.book_vk = vk
 
     def _reset_signal(self):
         self.poll_confirmed = self.poll_low = False
@@ -450,14 +464,14 @@ class ManualHold:
         if (ctypes.sizeof(_KeyPacket) <= n <= ctypes.sizeof(data)
                 and data.header.size == n and data.header.kind == 1
                 and not (data.flags & 6) and data.vk != 255
-                and (data.scan == 0x29 or data.vk == BOOK_KEY)):
+                and (data.vk == self.book_vk or (self.book_vk == BOOK_KEY and data.scan == 0x29))):
             # Preserve a physical break across same-frame key repeats.
             # Never queue a completed tap or treat repeated makes as edges.
             if (self.down or self.observed) and data.flags & 1:
                 self.released = True
             if not self.down or data.flags & 1:
                 self.poll_confirmed = self.poll_low = False
-            self.raw_book_key = data.vk == BOOK_KEY
+            self.raw_book_key = data.vk == self.book_vk
             if not self.down and not data.flags & 1:
                 self.raw_presses += 1
             self.down = not bool(data.flags & 1)
@@ -483,7 +497,7 @@ class ManualHold:
                 # non-US physical key or one low sample cannot cancel it.
                 if not self.raw_book_key:
                     return 0x8000
-                if u32.GetAsyncKeyState(BOOK_KEY) & 0x8000:
+                if u32.GetAsyncKeyState(self.book_vk) & 0x8000:
                     self.poll_hits += 1
                     self.poll_confirmed, self.poll_low = True, False
                 elif self.poll_confirmed:
@@ -494,7 +508,7 @@ class ManualHold:
                         return 0
                     self.poll_low = True
                 return 0x8000
-        value = u32.GetAsyncKeyState(key)
+        value = u32.GetAsyncKeyState(self.book_vk if key == BOOK_KEY else key)
         if key == BOOK_KEY and value & 0x8000:
             self.poll_hits += 1
         return value

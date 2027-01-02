@@ -622,7 +622,23 @@ internal static partial class LeagueAutoStart {
         CheckAppFolder(AppDir);
         return root;
     }
-    internal static Process LaunchVerified(string source, Version expected, string digest, string nonce) {
+    // A scanner or indexer may briefly hold the just-downloaded file.
+    // Reopen and revalidate on each attempt. Never retry after CreateProcess.
+    internal static T WithFileRetry<T>(Func<T> attempt,CancellationToken token) {
+        for(int i=0;;i++) {
+            token.ThrowIfCancellationRequested();
+            try { return attempt(); }
+            catch(IOException error) {
+                if(i>=3 || (error.HResult!=unchecked((int)0x80070020) &&
+                    error.HResult!=unchecked((int)0x80070021)) || AssistantUpdate.Terminal(error)) throw;
+                if(token.WaitHandle.WaitOne(150<<i)) token.ThrowIfCancellationRequested();
+            }
+        }
+    }
+    internal static Process LaunchVerified(string source, Version expected, string digest, string nonce,CancellationToken token) {
+        return WithFileRetry(()=>LaunchAttempt(source,expected,digest,nonce,token),token);
+    }
+    static Process LaunchAttempt(string source, Version expected, string digest, string nonce,CancellationToken token) {
         string root=UpgradeRoot(expected);
         string destination=Path.Combine(root,expected.ToString());
         Directory.CreateDirectory(destination);
@@ -648,6 +664,7 @@ internal static partial class LeagueAutoStart {
             if (!String.Equals(BitConverter.ToString(sha.ComputeHash(file)).Replace("-",""),digest,StringComparison.OrdinalIgnoreCase)
                 || FileVersionInfo.GetVersionInfo(path).ProductVersion!=expected.ToString())
                 throw new InvalidDataException("本地更新文件校验失败。");
+            token.ThrowIfCancellationRequested();
             return Process.Start(new ProcessStartInfo(path,UpgradeHandoff.Argument+" "+nonce) {
                 WorkingDirectory=destination,UseShellExecute=false,CreateNoWindow=true
             });
@@ -833,9 +850,13 @@ internal sealed class UpgradeHandoff : IDisposable {
             token.ThrowIfCancellationRequested();
             ManagedRetirement.RecordCurrent();
             token.ThrowIfCancellationRequested();
-            transaction.child=LeagueAutoStart.LaunchVerified(file,expected,digest,nonce);
-            if (transaction.child==null || !transaction.Await(transaction.ready,150000,token))
+            transaction.child=LeagueAutoStart.LaunchVerified(file,expected,digest,nonce,token);
+            if (transaction.child==null || !transaction.Await(transaction.ready,150000,token)) {
+                if(transaction.child!=null && transaction.child.HasExited &&
+                    (transaction.child.ExitCode==225 || transaction.child.ExitCode==226 || transaction.child.ExitCode==1223))
+                    throw new System.ComponentModel.Win32Exception(transaction.child.ExitCode);
                 throw new IOException("新版预检失败。");
+            }
             return transaction;
         } catch {
             transaction.Abort();
@@ -875,13 +896,17 @@ internal sealed class UpgradeHandoff : IDisposable {
                 try { handoff.child=Process.Start(cmd); }
                 catch (System.ComponentModel.Win32Exception error) {
                     Program.Log("upgrade consent: "+error.NativeErrorCode);
-                    return 2;
+                    return error.NativeErrorCode==225 || error.NativeErrorCode==226 || error.NativeErrorCode==1223 ? error.NativeErrorCode : 2;
                 }
             }
             if (handoff.child==null) return 2;
             while (!handoff.Cancelled) {
                 if (handoff.committed.WaitOne(250)) return 0;
-                if (handoff.child.HasExited) return handoff.committed.WaitOne(0)?0:2;
+                if (handoff.child.HasExited) {
+                    if(handoff.committed.WaitOne(0)) return 0;
+                    int code=handoff.child.ExitCode;
+                    return code==225 || code==226 ? code : 2;
+                }
             }
             return 2;
         }
@@ -958,7 +983,7 @@ internal static partial class LeagueAutoStart {
                     if (key==null || !Object.Equals(key.GetValue(VerifiedDesktop),Path.GetFileName(AppDir))) return;
                 }
                 dynamic folder=Scheduler().GetFolder("\\");
-                if (ClientTask(folder)!=null) return;
+                if (ClientTask(folder)!=null || !VerifyRemovalEntry()) return;
                 dynamic login=LoginTask(folder);
                 if (ReadLaunchChoice()==LaunchChoice.Disabled) {
                     if (login!=null || (LinkPath()!=null && !SamePath(LinkPath(),Helper)) || MutexExists(LinkMutex)) return;
@@ -1221,6 +1246,10 @@ internal static partial class ManagedRetirement {
             Exe="7484f6ab1671d044c3503916d949acd7c48630b0a8993bdd747fcfbdd6ea0e19",
             Id="905fce86ec7265bf61bf7074e74d3c91d7d6a60b194323892219dd2998310ef2",
             Manifest="b2306abbbd37ab07ef791d9be6ad343cfd63261d3e3e5d17393d78a3b235f6f0" };
+        if (label=="0.2.46") return new Stamp { Label=label, Link="a4ca8498d70d80d986e8af256ccd3bfc6add9b7c53f7ffec31bffc7ee72a3613",
+            Exe="9c3d9ae42e6b6a36c17f61086ac096ba3324e151a4f4349408d11aaeba2d89b7",
+            Id="3722904a1fbf7c130a1016c2ab1384762922b0d398e2e6b7c963cfc7bd33b4ac",
+            Manifest="a3978eb49adfe8c85a248dd0c865a9bce39e48c010d4807b3009aad33840ffd6" };
         if (label=="0.2.43") return new Stamp { Label=label, Link="a4ca8498d70d80d986e8af256ccd3bfc6add9b7c53f7ffec31bffc7ee72a3613",
             Exe="2de0a470a7a9cb177dfe519d0002c0b8017ecd93d3db76186a9049dbe20e89f9",
             Id="52a804b98dc0676533a41c5bc8ee7f902a06ced14edbf345c057773a70e76ae5",

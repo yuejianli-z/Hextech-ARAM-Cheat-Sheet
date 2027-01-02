@@ -7,6 +7,10 @@ using System.Reflection;
 using System.Runtime.Serialization;
 using System.Text;
 
+[assembly: AssemblyProduct("海斗小抄")]
+[assembly: AssemblyInformationalVersion("0.2.47")]
+[assembly: AssemblyFileVersion("0.2.47.0")]
+
 static class LeagueAutoStart {
     internal static Version LinkedVersion() { return null; }
 }
@@ -32,7 +36,12 @@ static class CheckVersionFallback {
         using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(json))) return AssistantUpdate.ReadVersion(stream);
     }
 
-    static void Main(string[] args) {
+    static int Main(string[] args) {
+        try { Run(args); return 0; }
+        catch(Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
+    }
+
+    static void Run(string[] args) {
         int calls = 0;
         var v = AssistantUpdate.FetchVersion(Raw, u => {
             calls++;
@@ -96,6 +105,17 @@ static class CheckVersionFallback {
         Check(AssistantUpdate.Compare(new Version(0,1,87), Published, v).Available == null, "linked");
         Check(AssistantUpdate.Failure(new WebException("", WebExceptionStatus.NameResolutionFailure)).Contains("解析"), "DNS hint");
         Check(AssistantUpdate.Failure(new WebException("", WebExceptionStatus.ProxyNameResolutionFailure)).Contains("代理"), "proxy hint");
+        int delay;
+        Check(AssistantUpdate.RetryDelay(new WebException("", WebExceptionStatus.NameResolutionFailure),1000,out delay)
+            && delay==1000,"temporary DNS failure should use the normal retry budget");
+        Check(!AssistantUpdate.RetryDelay(new WebException("", WebExceptionStatus.TrustFailure),1000,out delay),"certificate failure is terminal");
+        Check(!AssistantUpdate.RetryDelay(new WebException("", WebExceptionStatus.RequestCanceled),1000,out delay),"cancellation is terminal");
+        Check(AssistantUpdate.RetryDelay(new WebException("", WebExceptionStatus.ProxyNameResolutionFailure),1000,out delay),"temporary proxy DNS");
+        Check(AssistantUpdate.RetryDelay(new WebException("", WebExceptionStatus.SecureChannelFailure),1000,out delay),"bare TLS negotiation");
+        Check(!AssistantUpdate.RetryDelay(new WebException("",new System.Security.Authentication.AuthenticationException(),WebExceptionStatus.SecureChannelFailure,null),1000,out delay),"TLS authentication is terminal");
+        Check(!AssistantUpdate.RetryDelay(new WebException("",new WebException("",WebExceptionStatus.TrustFailure),WebExceptionStatus.ReceiveFailure,null),1000,out delay),"wrapped trust failure is terminal");
+        Check(PackageDownload.TestDnsRecovery(true),"restart after range refusal");
+        Check(PackageDownload.TestDnsRecovery(),"resumed after DNS interruption");
         Console.WriteLine("offline checks passed: " + checks);
         if (Array.IndexOf(args, "--online") < 0) return;
         var method = typeof(AssistantUpdate).GetMethod("RequestVersion", BindingFlags.NonPublic | BindingFlags.Static);
@@ -108,5 +128,36 @@ static class CheckVersionFallback {
         });
         Console.WriteLine("online: primary path=" + current + ", simulated raw timeout + live API=" + recovered);
         Check(current == recovered, "versions differ");
+    }
+}
+
+// Simulate a dropped transfer followed by a temporary GitHub DNS failure.
+// The test executable itself supplies the fixture for the version and SHA checks.
+internal static partial class PackageDownload {
+    internal static bool TestDnsRecovery(bool refuseRange=false) {
+        byte[] payload=File.ReadAllBytes(Assembly.GetExecutingAssembly().Location);
+        string digest;
+        using(var hash=System.Security.Cryptography.SHA256.Create())
+            digest=BitConverter.ToString(hash.ComputeHash(payload)).Replace("-","");
+        string directory=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N"))).FullName;
+        int calls=0;
+        try {
+            string staged=StageCore(new Version(0,2,47),digest,directory,null,System.Threading.CancellationToken.None,
+                (url,token,offset)=>{
+                    calls++;
+                    if (url.Host!="github.com" || offset!=(calls==1 || (calls==3 && refuseRange)?0:128)) throw new Exception("wrong host or offset");
+                    if (calls==1) return new Reply {Status=200,Length=payload.Length,Body=new MemoryStream(payload,0,128)};
+                    if (calls==2 && refuseRange) return new Reply{Status=416};
+                    if (calls==3 && refuseRange) return new Reply{Status=200,Length=payload.Length,Body=new MemoryStream(payload)};
+                    if (calls==2) throw new WebException("",WebExceptionStatus.NameResolutionFailure);
+                    return new Reply {Status=206,Length=payload.Length-offset,
+                        Range="bytes 128-"+(payload.Length-1)+"/"+payload.Length,
+                        Body=new MemoryStream(payload,128,payload.Length-128)};
+                });
+            return calls==3 && new FileInfo(staged).Length==payload.Length;
+        } finally {
+            File.Delete(Path.Combine(directory,"HextechAssistant-0.2.47.exe"));
+            Directory.Delete(directory);
+        }
     }
 }

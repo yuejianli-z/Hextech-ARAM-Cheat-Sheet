@@ -58,7 +58,10 @@ internal static partial class Program {
                 args=new string[0];
             }
             return UpgradeHandoff.Finish(Launch(args));
-        } catch (Exception e) { Log("upgrade startup: "+e.Message); return 2; }
+        } catch (Exception e) {
+            Log("upgrade startup: "+e.Message);
+            return AssistantUpdate.BlockedByProtection(e) ? 225 : 2;
+        }
     }
     static int Launch(string[] args) {
         if (args.Length>0 && args[0]==DesktopAccess.Confirmed) {
@@ -994,12 +997,14 @@ internal sealed partial class AssistantWindow : Form {
     internal static string UpgradeFailureText(Exception error) {
         if (AssistantUpdate.BlockedByProtection(error))
             return "安全软件已拦截更新，请查看保护历史";
+        if (WindowsCode(error)==1223) return "已取消更新授权，当前版本继续运行";
         if (error is AssistantUpdate.UpdateFailure) return error.Message;
         if (error is TimeoutException) return "更新超时，请重试";
         if (error is InvalidDataException)
             return error.Message=="本地更新文件校验失败。" ?
                 "本地版本文件冲突，请从发布页重新安装" : "校验失败，已保留当前版本";
-        if(error is UnauthorizedAccessException)return "无法写入更新目录，请检查文件权限";
+        if(error is UnauthorizedAccessException || WindowsCode(error)==5)return "无法写入更新目录，请检查文件权限";
+        if(error is IOException && error.Message=="新版预检失败。")return "新版预检失败，已保留当前版本";
         if(error is IOException) {
             int code=WindowsCode(error);
             if(code==112 || code==39)return "磁盘空间不足，请清理后重试";
@@ -1135,12 +1140,29 @@ internal sealed partial class AssistantWindow : Form {
         skin.ShowReceived("确认更新较慢，请勿重复安装");
         skin.Report("update","U12","正在确认更新，请勿重复安装。若持续未完成，请复制诊断信息。");
     }
+    bool startupRetried;
+    internal static bool RetryUpgradeStart(string fault) {
+        return fault=="start-32" || fault=="start-33" || fault=="exit-22" || fault=="exit-23";
+    }
     async void ConfirmUpgrade() {
         var transaction=UpgradeHandoff.Incoming;
         if (transaction==null || closing || exitRequested || IsDisposed) return;
         if (confirmingUpgrade) {
             // Only the existing writer may finish or roll back the registration.
             if (SlowCommit(upgradeTimer.ElapsedMilliseconds,commitStarted)) ShowSlowCommit();
+            return;
+        }
+        // The outgoing supervisor can release its PID before its file lock.
+        // Retry only once after the failed job has fully stopped.
+        if (!busy && !running && screen=="runtime-error" && !startupRetried &&
+            !transaction.Cancelled && upgradeTimer.ElapsedMilliseconds<115000 &&
+            environment!=null && environment.ready && RetryUpgradeStart(faultCode)) {
+            startupRetried=true;
+            busy=true;
+            try { await Task.Delay(750); } finally { busy=false; }
+            if(!closing && !exitRequested && !IsDisposed && !running &&
+                transaction==UpgradeHandoff.Incoming && !transaction.Cancelled)
+                await StartAssistant();
             return;
         }
         if (transaction.Cancelled || upgradeTimer.ElapsedMilliseconds>120000
@@ -1159,8 +1181,8 @@ internal sealed partial class AssistantWindow : Form {
             });
             transaction.Accept();
             committedLink=verified;
-            LeagueAutoStart.RegisterUninstall();
-            Program.Log("upgrade committed");
+            removalPending=!LeagueAutoStart.EnsureRemovalEntry();
+            Program.Log(removalPending ? "upgrade active, Windows registration pending" : "upgrade committed");
         } catch (Exception error) {
             Program.Log("upgrade rollback: "+error.Message);
             exitRequested=true;
@@ -1170,9 +1192,12 @@ internal sealed partial class AssistantWindow : Form {
         catch (Exception error) { Program.Log("playbook reader: "+error.Message); }
         ReadLinkPreferences();
         ApplyCommittedLink();
-        ShowUpgradeResult("已更新到 "+Application.ProductVersion,true);
+        if (removalPending) ShowUpgradeResult(RegistrationPending);
+        else ShowUpgradeResult("已更新到 "+Application.ProductVersion,true);
         TryRetirement();
     }
+    const string RegistrationPending="新版已启动，Windows 卸载信息尚未同步。已暂停旧版清理，将自动重试。";
+    bool removalPending;
     bool CanRetireNow() {
         return !preview && !closing && !removing && !exitRequested && !busy && !autoLaunchBusy && !linkRepair && !updatingData
             && !UpgradeHandoff.Pending && upgradeDownload==null && pendingRelease==null
@@ -1187,6 +1212,18 @@ internal sealed partial class AssistantWindow : Form {
             await Task.Delay(2000);
             if (!CanRetireNow()) return;
             retirementAttempts++;
+            if (LeagueAutoStart.IsManagedDesktop) {
+                bool registered=await Task.Run(delegate { return LeagueAutoStart.EnsureRemovalEntry(); });
+                if (closing || IsDisposed) return;
+                if (!registered) {
+                    if (!removalPending) SetUpgradeMessage(RegistrationPending,false);
+                    removalPending=true;
+                    return;
+                }
+                if (removalPending) SetUpgradeMessage("Windows 卸载信息已同步",true);
+                removalPending=false;
+                if (!CanRetireNow()) return;
+            }
             var removed=new List<string>();
             bool done=await Task.Run(delegate {
                 return ManagedRetirement.SweepWithReport(delegate {
@@ -1583,13 +1620,43 @@ internal sealed partial class AssistantWindow : Form {
     }
     // A PID can refer to a new process after a crash or reboot. Never signal
     // an older portable assistant until its original process has been identified.
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetProcessTimes(IntPtr process,out long created,out long exited,out long kernel,out long user);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetExitCodeProcess(IntPtr process,out uint code);
+    [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern bool QueryFullProcessImageNameW(IntPtr process,uint flags,StringBuilder path,ref uint length);
+    static bool StillRunning(IntPtr process) {
+        uint code;
+        if(!GetExitCodeProcess(process,out code)) throw new Win32Exception();
+        return code==259;
+    }
     internal static bool PreviousSupervisor(string pidPath, int pid) {
         if (pid <= 0 || !File.Exists(pidPath)) return false;
         try {
             DateTime written = File.GetLastWriteTimeUtc(pidPath);
-            using (var process = Process.GetProcessById(pid)) {
-                if (process.HasExited || process.StartTime.ToUniversalTime() > written) return false;
-                string executable = process.MainModule.FileName;
+            // Match launch.py. Query one handle without VM_READ or SYNCHRONIZE.
+            IntPtr process=OpenProcess(0x1000,false,pid);
+            if(process==IntPtr.Zero) {
+                int reason=Marshal.GetLastWin32Error();
+                if(reason==87) return false;
+                throw new Win32Exception(reason);
+            }
+            try {
+                if(!StillRunning(process)) return false;
+                long created,exited,kernel,user;
+                if(!GetProcessTimes(process,out created,out exited,out kernel,out user)) throw new Win32Exception();
+                if(created>written.ToFileTimeUtc()) return false;
+                var path=new StringBuilder(32768);
+                uint length=(uint)path.Capacity;
+                if(!QueryFullProcessImageNameW(process,0,path,ref length)) {
+                    var failure=new Win32Exception();
+                    if(!StillRunning(process)) return false;
+                    throw failure;
+                }
+                string executable=path.ToString();
                 string name = Path.GetFileNameWithoutExtension(executable);
                 if (!String.Equals(name,"python",StringComparison.OrdinalIgnoreCase)
                     && !String.Equals(name,"pythonw",StringComparison.OrdinalIgnoreCase)) return false;
@@ -1598,12 +1665,13 @@ internal sealed partial class AssistantWindow : Form {
                     !folder.Name.Equals("python",StringComparison.OrdinalIgnoreCase) ||
                     !folder.Parent.Name.Equals("runtime",StringComparison.OrdinalIgnoreCase) ||
                     !File.Exists(Path.Combine(folder.Parent.Parent.FullName,@"mvp\vision\start.py"))) return false;
-                return !process.HasExited && File.GetLastWriteTimeUtc(pidPath)==written &&
+                return StillRunning(process) && File.GetLastWriteTimeUtc(pidPath)==written &&
                        File.ReadAllText(pidPath).Trim()==pid.ToString();
-            }
-        } catch (ArgumentException) { return false; }
-          catch (InvalidOperationException) { return false; }
-          catch (FileNotFoundException) { return false; }
+            } finally { Native.CloseHandle(process); }
+        } catch (Win32Exception error) {
+            if (error.NativeErrorCode==5 && LeagueAutoStart.SnapshotExcludesSupervisor(pid)) return false;
+            throw;
+        } catch (FileNotFoundException) { return false; }
     }
     static bool PreviousForStart(string pidPath, out int old) {
         old = 0;
@@ -1612,9 +1680,9 @@ internal sealed partial class AssistantWindow : Form {
             try {
                 return File.Exists(pidPath) && Int32.TryParse(File.ReadAllText(pidPath).Trim(),out old)
                     && PreviousSupervisor(pidPath,old);
-            } catch (IOException ex) {
+            } catch (Exception ex) {
                 int reason = WindowsCode(ex);
-                if (n>=4 || (reason!=32 && reason!=33) || File.Exists(stop)) throw;
+                if (n>=4 || (reason!=5 && reason!=32 && reason!=33) || File.Exists(stop)) throw;
                 Thread.Sleep(40*n); // This lookup runs in Task.Run, never on the UI thread.
                 if (File.Exists(stop)) throw;
             }
@@ -1625,6 +1693,7 @@ internal sealed partial class AssistantWindow : Form {
         emptyChecks = 0;
         runtimeDetail = faultCode = null;
         standby = paused = false; busy = true; SetScreen("starting");
+        string stage="旧后台检查";
         try {
             // Cooperate with an older portable run through its own STOP contract.
             // Never kill an arbitrary PID that might have been reused.
@@ -1632,6 +1701,7 @@ internal sealed partial class AssistantWindow : Form {
                 string pidPath = Path.Combine(Program.Output, "assistant.pid");
                 int old;
                 if (PreviousForStart(pidPath,out old)) {
+                    stage="旧后台退出请求";
                     File.WriteAllText(Path.Combine(Program.Output, "STOP"), "");
                     var until = DateTime.UtcNow.AddSeconds(8);
                     while (PreviousSupervisor(pidPath, old) && DateTime.UtcNow < until) Thread.Sleep(100);
@@ -1639,25 +1709,27 @@ internal sealed partial class AssistantWindow : Form {
                 }
             });
             if (closing) return;
+            stage="运行目录";
             Directory.CreateDirectory(Program.Output);
+            stage="启动配置";
             var start=Program.PythonCommand("start.py", "");
             playbookReader.Attach(start);
-            supervisor = job.Start(start);
+            supervisor = job.Start(start,step=>stage=step);
             startedAt = faultSince = DateTime.UtcNow;
             lastHeartbeat = null; stable = 0; running = true;
             Program.Log("supervisor started: " + supervisor.Id);
         } catch (Exception error) {
             int code=WindowsCode(error);
-            faultCode="start-"+code;
+            faultCode="start-"+(code==5 ? LeagueSkin.AccessCode(stage) : code.ToString());
             runtimeDetail=code==225 || code==226?"安全软件已阻止启动，请查看保护历史。":
                 code==112 || code==39?"磁盘空间不足，请清理后重启助手后台。":
                 code==32 || code==33?"启动文件被占用，请稍后重试。":
-                error is UnauthorizedAccessException || code==5 ? "Windows 拒绝了助手的启动或文件访问请求。" :
+                error is UnauthorizedAccessException || code==5 ? "Windows 拒绝访问（"+stage+"）。请核对保护历史和文件权限。" :
                 error is FileNotFoundException || error is DirectoryNotFoundException || code==2 || code==3 ?
                 "启动文件缺失，请重新下载完整程序。" :
                 error.Message=="上一个助手尚未退出，请稍后重试。" ? error.Message :
                 "助手后台启动失败，请稍后重试。";
-            Program.Log("start: "+error.GetType().Name+" code="+code+" "+error.Message);
+            Program.Log("start: "+error.GetType().Name+" code="+code+" stage="+stage+" "+error.Message);
             running=false;
             SetScreen("runtime-error");
         }
@@ -2458,6 +2530,7 @@ internal sealed partial class AssistantWindow : Form {
             var updated=ShortcutSettings.Load(path);
             change(updated);
             updated.Save(path);
+            playbookReader.UpdateBookKey(updated.bookKey);
             if(skin!=null) {skin.Report("settings"); skin.Report("prefRead");}
             ShowChoiceSettings(updated);
         } catch(Exception error) {
@@ -2629,8 +2702,9 @@ internal sealed class OwnedJob : IDisposable {
         var limits = new Native.JobLimits(); limits.BasicLimitInformation.LimitFlags = 0x2000;
         if (!Native.SetInformationJobObject(handle, 9, ref limits, (uint)Marshal.SizeOf(limits))) throw new Win32Exception();
     }
-    internal Process Start(ProcessStartInfo start) {
+    internal Process Start(ProcessStartInfo start, Action<string> stage=null) {
         lock (gate) {
+            if(stage!=null) stage("进程组初始化");
             Ensure(); var startup = new Native.Startup(); startup.cb = Marshal.SizeOf(startup);
             var values = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string key in start.EnvironmentVariables.Keys) values[key] = start.EnvironmentVariables[key];
@@ -2639,13 +2713,24 @@ internal sealed class OwnedJob : IDisposable {
             environment.Append('\0');
             IntPtr block = Marshal.StringToHGlobalUni(environment.ToString()); Native.ProcessInfo process;
             try {
+                if(stage!=null) stage("后台创建");
                 // Assign suspended, before Python can spawn descendants.
                 if (!Native.CreateProcess(start.FileName, new StringBuilder(Program.Quote(start.FileName) + " " + start.Arguments), IntPtr.Zero, IntPtr.Zero, false,
                     0x08000000 | 0x00000004 | 0x00000400, block, start.WorkingDirectory, ref startup, out process)) throw new Win32Exception();
             } finally { Marshal.FreeHGlobal(block); }
             try {
-                if (!Native.AssignProcessToJobObject(handle, process.process)) { Native.TerminateProcess(process.process, 1); throw new Win32Exception(); }
-                if (Native.ResumeThread(process.thread) == UInt32.MaxValue) { Native.TerminateProcess(process.process, 1); throw new Win32Exception(); }
+                if(stage!=null) stage("进程组接管");
+                if (!Native.AssignProcessToJobObject(handle, process.process)) {
+                    var failure=new Win32Exception();
+                    Native.TerminateProcess(process.process, 1);
+                    throw failure;
+                }
+                if(stage!=null) stage("后台执行");
+                if (Native.ResumeThread(process.thread) == UInt32.MaxValue) {
+                    var failure=new Win32Exception();
+                    Native.TerminateProcess(process.process, 1);
+                    throw failure;
+                }
                 return Process.GetProcessById((int)process.pid);
             } finally { Native.CloseHandle(process.thread); Native.CloseHandle(process.process); }
         }
@@ -2657,6 +2742,12 @@ internal sealed class ShortcutSettings {
     internal bool portraitOnCards, hoverBlueEdge;
     internal bool draftRankEnabled=true, draftRankFrame, draftTeamOnRows;
     internal int draftRankFrameWidth=2;
+    internal const int DefaultBookKey=0xC0;
+    internal int bookKey=DefaultBookKey;
+    internal static bool AllowedBookKey(int k) {
+        return (k>=0x41 && k<=0x5A) || (k>=0x30 && k<=0x39) || (k>=0x70 && k<=0x7B)
+            || (k>=0xBA && k<=0xC0) || (k>=0xDB && k<=0xDE) || k==0xE2;
+    }
     internal bool recommendationSound=true;
     internal bool team=true, routes=true, loading=true, tab=true, shop=true;
     internal string effect="full";
@@ -2775,6 +2866,10 @@ internal sealed class ShortcutSettings {
         var root = ReadProfileObject(json,settings.document);
         settings.portraitOnCards=ExplicitlyEnabled(Member(root,"champion_portrait_on_cards"));
         settings.hoverBlueEdge=ExplicitlyEnabled(Member(root,"card_hover_blue_edge"));
+        var key=Member(root,"playbook_key");
+        int vk;
+        if(key!=null && key.GetAttribute("type")=="number" && WholeSetting(key.InnerText,1,254,out vk) && AllowedBookKey(vk))
+            settings.bookKey=vk;
         settings.draftRankEnabled=DefaultOn(Member(root,"draft_rank_enabled"));
         settings.draftRankFrame=ExplicitlyEnabled(Member(root,"draft_rank_frame"));
         var width=Member(root,"draft_rank_frame_width");
@@ -2839,6 +2934,7 @@ internal sealed class ShortcutSettings {
         }
         SetValue("champion_portrait_on_cards", "boolean", portraitOnCards ? "true" : "false");
         SetValue("card_hover_blue_edge", "boolean", hoverBlueEdge ? "true" : "false");
+        SetValue("playbook_key","number",bookKey.ToString(System.Globalization.CultureInfo.InvariantCulture));
         SetValue("draft_rank_enabled","boolean",draftRankEnabled?"true":"false");
         SetValue("draft_rank_frame", "boolean", draftRankFrame ? "true" : "false");
         SetValue("draft_rank_frame_width", "number", draftRankFrameWidth.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -2996,7 +3092,8 @@ internal sealed class PlaybookReader : IDisposable {
                 }
             }
             string id=Guid.NewGuid().ToString("N"),name=@"Local\HaiDou.Playbook."+id;
-            map=System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(name,16,System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
+            map=System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(name,24,System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite);
+            UpdateBookKey(ShortcutSettings.Load(Path.Combine(Program.Profile,"settings.json")).bookKey);
             bool own;
             wake=new EventWaitHandle(false,EventResetMode.AutoReset,name+".wake",out own);
             if (!own) throw new IOException("玩法键会话冲突");
@@ -3026,6 +3123,10 @@ internal sealed class PlaybookReader : IDisposable {
     // Reuse the one session already attached to the game observer. Never launch
     // another reader while an old child is unconfirmed or a request is pending.
     Process unconfirmed;
+    internal void UpdateBookKey(int key) {
+        if(map==null) return;
+        using(var view=map.CreateViewAccessor(16,8)) view.Write(0,key);
+    }
     internal bool CanRetry {
         get {
             lock(readerLock) {
