@@ -4,9 +4,9 @@
 
 海斗小抄是一款《英雄联盟》海克斯大乱斗助手，采用接近游戏原生的界面风格，提供符文数据、套路组合和出装推荐。
 
-| 系统 | 下载 0.2.46 | 使用方式 |
+| 系统 | 下载 0.2.54 | 使用方式 |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | [**HextechAssistant-0.2.46.exe**](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.46/HextechAssistant-0.2.46.exe) | 只需这一个文件，双击运行或升级。 |
+| Windows 10 / 11 x64 | [**HextechAssistant-0.2.54.exe**](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.54/HextechAssistant-0.2.54.exe) | 只需这一个文件，双击运行或升级。 |
 
 **当前版本适用于国服简体中文客户端。**
 
@@ -18,7 +18,7 @@ For the Simplified Chinese client on China servers only. [Setup, controls and sc
 2. 在「运行状态」确认胜率数据已载入、中文识别已就绪。如果缺少组件，到「启动与诊断 → 中文识别」点「安装 Windows 中文识别」。
 3. 进入海克斯大乱斗，按 **Esc → 视频 → 窗口模式 → 无边框 → 确认**，让小抄能显示在游戏画面上。
 
-**已有旧版**　对局结束后点左下角「检查程序更新」，也可直接运行上面的 EXE。无需卸载，原有设置、自建套路和启动联动选择会保留。[升级与排查](docs/guide.md#更新与排查)
+**已有旧版**　对局结束后点左下角「检查程序更新」，旧版仍使用原来的更新流程。若更新失败，请直接下载并运行上面的 EXE。无需卸载，原有设置、自建套路和启动联动选择会保留。[升级与排查](docs/guide.md#更新与排查)
 
 ## 常用操作
 
@@ -27,7 +27,7 @@ For the Simplified Chinese client on China servers only. [Setup, controls and sc
 | 选卡 | 点顶部套路名两侧的箭头，或按 **Shift + ← / →** 切换套路。 |
 | 看计分板 | 按住 **Tab**，点套路名两侧的箭头或按 **← / →**。松开后保留选择。 |
 | 买装备 | 打开商店，右侧按顺序列出装备。按 **Shift + ← / →** 换一套。 |
-| 查玩法手册 | 按住 `~` 查看，松开收起。点击右侧圆形入口可固定，按 **Esc** 关闭。 |
+| 查玩法手册 | 默认按住 `~` 查看，松开收起。可在「助手设置 → 局内显示 → 查看与切换」改键。点击右侧圆形入口可固定，按 **Esc** 关闭。 |
 | 暂停或退出 | 在「运行状态」勾选「暂停识别与推荐」。关窗会收至托盘，右键托盘图标选「退出助手」可完全退出。 |
 
 ## 选英雄

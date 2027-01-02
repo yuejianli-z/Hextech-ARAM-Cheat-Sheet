@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [第三方组件与来源](THIRD_PARTY.md) · [English](#english)
 
-普通用户只需下载并运行 [HextechAssistant-0.2.46.exe](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.46/HextechAssistant-0.2.46.exe)。下面的步骤适合希望核对、修改或重新编译桌面版的开发者。
+普通用户只需下载并运行 [HextechAssistant-0.2.54.exe](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.54/HextechAssistant-0.2.54.exe)。下面的步骤适合希望核对、修改或重新编译桌面版的开发者。
 
 ## 构建范围
 
@@ -20,7 +20,7 @@
 ## 构建与验证
 
 1. 获取与发行标签一致的仓库源码，在根目录新建 `seed` 文件夹。
-2. 将 [0.2.46 发行页](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/tag/v0.2.46)的 EXE 与 `SHA256SUMS.txt` 放入 `seed`。保留原始文件名，每次只放一份安装包。校验值必须取自可信的发行页。
+2. 将 [0.2.54 发行页](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/tag/v0.2.54)的 EXE 与 `SHA256SUMS.txt` 放入 `seed`。保留原始文件名，每次只放一份安装包。校验值必须取自可信的发行页。
 3. 从仓库根目录运行以下 PowerShell 命令。带版本号的附件和历史固定文件名均可使用。
 
 ```powershell
@@ -34,7 +34,7 @@ $digest = ($lines[0] -split '\s+')[0]
 python -B -X utf8 build_standalone.py --seed $seed.FullName --sha256 $digest --check
 ```
 
-结果写入 `build/HextechAssistant-0.2.46.exe`。输入包保持不变。校验或编译失败时不会替换上次成功的输出。默认版本号为 `0.2.46`，使用 `--version` 指定自定义版本号后，输出文件名也会随之变化。
+结果写入 `build/HextechAssistant-0.2.54.exe`。输入包保持不变。校验或编译失败时不会替换上次成功的输出。默认版本号为 `0.2.54`，使用 `--version` 指定自定义版本号后，输出文件名也会随之变化。
 
 `--check` 会在一次性工作目录调用新程序的解包逻辑，检查首次解包、缓存复用和解包中断后的恢复，逐项比对解包后的助手脚本，最后用包内 Python 执行离线回归测试。它不启动游戏或安装登录联动。依赖私人录像、截图和旧发布记录的测试在报告中标记为跳过。解包验证结果写入 `build/verified.json`，测试输出写入 `build/tests.log`。常规编译可以省略此选项。
 
@@ -58,7 +58,7 @@ python -B -X utf8 build_standalone.py --seed $seed.FullName --sha256 $digest --c
 
 ### Build the Windows desktop app from source
 
-To use the app, download and run [HextechAssistant-0.2.46.exe](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.46/HextechAssistant-0.2.46.exe). The following instructions are for developers who want to inspect, modify or rebuild the desktop app.
+To use the app, download and run [HextechAssistant-0.2.54.exe](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.54/HextechAssistant-0.2.54.exe). The following instructions are for developers who want to inspect, modify or rebuild the desktop app.
 
 ### What the build includes
 
@@ -76,7 +76,7 @@ The repository does not include private gameplay recordings, internal review mat
 ### Build and verify
 
 1. Check out the source for the matching release tag and create a `seed` directory at the repository root.
-2. Put the original EXE and `SHA256SUMS.txt` from the [0.2.46 release](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/tag/v0.2.46) in `seed`. Keep the original filenames and only one release EXE in that directory. Use checksums from a trusted release page.
+2. Put the original EXE and `SHA256SUMS.txt` from the [0.2.54 release](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/tag/v0.2.54) in `seed`. Keep the original filenames and only one release EXE in that directory. Use checksums from a trusted release page.
 3. Run these PowerShell commands from the repository root. The filename check accepts versioned executables and the older fixed filename.
 
 ```powershell
@@ -90,7 +90,7 @@ $digest = ($lines[0] -split '\s+')[0]
 python -B -X utf8 build_standalone.py --seed $seed.FullName --sha256 $digest --check
 ```
 
-The default output is `build/HextechAssistant-0.2.46.exe`. The input EXE is left intact. If verification or compilation fails, the last successful output stays in place. The default version is `0.2.46`. Passing a custom three-part numeric version with `--version` changes the output filename accordingly.
+The default output is `build/HextechAssistant-0.2.54.exe`. The input EXE is left intact. If verification or compilation fails, the last successful output stays in place. The default version is `0.2.54`. Passing a custom three-part numeric version with `--version` changes the output filename accordingly.
 
 The optional `--check` flag runs the new executable’s extraction logic in an isolated temporary directory, tests initial extraction, cache reuse and recovery from incomplete extraction, then compares the extracted scripts with the source tree. The bundled Python runs the offline regression suite. Checks do not launch League or register a sign-in task. Tests that require private recordings, screenshots or historical release records are marked as skipped. See `build/verified.json` for extraction results and `build/tests.log` for the test output.
 

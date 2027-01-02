@@ -2,7 +2,7 @@
 
 [Project overview](README.en.md) · [User guide](guide.en.md) · [简体中文](privacy.md)
 
-Version 0.2.46 reads Augment names, stores settings and saves your own builds on this PC. Update requests exclude your game account, screenshots, personal builds and logs. If recognition fails, the app may retain a small number of cropped card images locally.
+Version 0.2.54 reads Augment names, stores settings and saves your own builds on this PC. Update requests exclude your game account, screenshots, personal builds and logs. If recognition fails, the app may retain a small number of cropped card images locally.
 
 ## While League is open
 

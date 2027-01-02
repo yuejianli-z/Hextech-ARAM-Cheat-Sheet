@@ -8,7 +8,7 @@
 
 ## 运行环境与依赖
 
-版本对应 0.2.46 的 Windows x64 构建资源包。下表链接到随包附带的许可原文，内容完全相同的文件只保留一份。涉及多种许可的组件以其随附声明为准。
+版本对应 0.2.54 的 Windows x64 构建资源包。下表链接到随包附带的许可原文，内容完全相同的文件只保留一份。涉及多种许可的组件以其随附声明为准。
 
 | 组件 | 用途 | 许可和声明 |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ This page lists third-party code, data and assets used in the Windows release. E
 
 ### Runtimes and dependencies
 
-The versions below correspond to the Windows x64 resource bundle for 0.2.46. The links lead to the original license notices supplied with the components. Identical files are kept once. For components with multiple licenses, refer to their accompanying notices.
+The versions below correspond to the Windows x64 resource bundle for 0.2.54. The links lead to the original license notices supplied with the components. Identical files are kept once. For components with multiple licenses, refer to their accompanying notices.
 
 | Component | Purpose | Licenses and notices |
 | --- | --- | --- |

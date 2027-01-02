@@ -4,9 +4,9 @@
 
 A League of Legends companion for ARAM: Mayhem. Compare champions, see which Augments fit your build and check what to buy next. **The app currently supports only the Simplified Chinese client on China servers.** This guide keeps the Chinese button names so you can find them in the app.
 
-| System | Download 0.2.46 | How to use it |
+| System | Download 0.2.54 | How to use it |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | [**HextechAssistant-0.2.46.exe**](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.46/HextechAssistant-0.2.46.exe) | Run this single file to install or update. |
+| Windows 10 / 11 x64 | [**HextechAssistant-0.2.54.exe**](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.54/HextechAssistant-0.2.54.exe) | Run this single file to install or update. |
 
 ## First game
 
@@ -14,7 +14,7 @@ A League of Legends companion for ARAM: Mayhem. Compare champions, see which Aug
 2. In 运行状态 (Status), check that win rate data is loaded and Chinese text recognition is ready. If OCR is missing, open 启动与诊断 → 中文识别 and click 安装 Windows 中文识别.
 3. In an ARAM: Mayhem match, press **Esc → Video → Window Mode → Borderless → Confirm** to show the overlay.
 
-**Already installed?** Between matches, click 检查程序更新 (Check for updates) at the bottom left or run the new EXE directly. You can skip uninstalling. Your saved settings, custom builds and launch preferences carry over. [Updates and troubleshooting](guide.en.md#updates-and-troubleshooting)
+**Already installed?** Between matches, click 检查程序更新 (Check for updates) at the bottom left. Your installed version handles this update. If it fails, download and run the EXE above. You can skip uninstalling. Your saved settings, custom builds and launch preferences carry over. [Updates and troubleshooting](guide.en.md#updates-and-troubleshooting)
 
 ## Controls
 
@@ -23,7 +23,7 @@ A League of Legends companion for ARAM: Mayhem. Compare champions, see which Aug
 | Choosing Augments | Click the arrows beside the build name at the top or press **Shift + ← / →** to switch builds. |
 | Checking the scoreboard | Hold **Tab** and click the arrows or press **← / →**. The selection stays when you release **Tab**. |
 | Shopping | Follow the list on the right. Press **Shift + ← / →** to switch builds. |
-| Comparing builds | Hold `~` to open the playbook and release to hide it. Click the round button on the right to pin the playbook and press **Esc** to close it. |
+| Comparing builds | Hold `~` by default and release to hide the playbook. Change the key under 助手设置 → 局内显示 → 查看与切换. Click the round button on the right to pin the playbook and press **Esc** to close it. |
 | Pausing or quitting | Check 暂停识别与推荐 under 运行状态 to pause. Closing the window sends the app to the tray. Right-click its icon and choose 退出助手 to quit. |
 
 ## Champion select

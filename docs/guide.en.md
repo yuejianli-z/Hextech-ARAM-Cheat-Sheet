@@ -4,7 +4,7 @@
 
 ## Before your first game
 
-[**Download HextechAssistant-0.2.46.exe**](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.46/HextechAssistant-0.2.46.exe) · [Release notes and checksums](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/tag/v0.2.46)
+[**Download HextechAssistant-0.2.54.exe**](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.54/HextechAssistant-0.2.54.exe) · [Release notes and checksums](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/tag/v0.2.54)
 
 Use Windows 10 / 11 x64 and the Simplified Chinese League client on China servers. You only need the EXE.
 
@@ -29,7 +29,7 @@ If a security tool blocks the file, keep it quarantined. Record the version, det
 Open PowerShell in the download folder. Adjust the filename if needed.
 
 ```powershell
-Get-FileHash -LiteralPath .\HextechAssistant-0.2.46.exe -Algorithm SHA256
+Get-FileHash -LiteralPath .\HextechAssistant-0.2.54.exe -Algorithm SHA256
 ```
 
 Compare the entire hash for the same file and release. If it differs, do not run the file. Download it again from the release page.
@@ -55,7 +55,9 @@ Open 助手设置 → 选人与加载 → 队友信息. Turn off 队友信息 to
 
 - **Scoreboard.** Hold **Tab** to view your current build. If several builds are available, click the arrows beside the name or press **← / →** to switch. Augment recommendations and the shop follow your selection even after you release **Tab**. Clicks elsewhere on the strip go through to the game.
 - **Shop.** The right column follows the current build’s purchase order. Check marks reflect your inventory in the game API. Sold items no longer count, and check marks may be missing if the app cannot read your inventory. Press **Shift + ← / →** in the shop or during Augment selection to switch builds.
-- **Playbook.** Hold `~` to open it and release the key to hide it. Click the round icon on the right to pin it. Press **Esc** to close it.
+- **Playbook.** By default, hold `~` to open it and release the key to hide it. Click the round icon on the right to pin it. Press **Esc** to close it.
+
+**Change the playbook key.** Open 助手设置 → 局内显示 → 查看与切换. Click the key beside 按住查看手册 and press a single letter, number, punctuation key or F1–F12. Press **Esc** to cancel or click 恢复默认 to restore `~`. Choose a key that is unbound in League to avoid triggering both actions.
 
 Your champion, level and items come from the game API. Tab, the shop and the playbook display guides stored on your PC, statistical builds or personal builds you have enabled. The app can identify some active Augments in summoner spell slots, but the API does not provide a complete list of your picks. **Treat the Augments in the strip as suggestions.** Check the game itself to see what you have taken.
 
@@ -68,7 +70,7 @@ The top bar lists core and alternative Augments for your current build. It shows
 For example, Kayle may be viewing 高胜率组合 when she rolls 屹立不倒. A badge in the lower right points to 天使花剑保前排 and shows its main Augment, 物法皆修. You can keep your current build and pick as usual. Clicks on the badge go through to the game.
 
 - A card gets a badge when it is a core pick for another available build and your current build does not list it as a core pick. The app skips Augments it has identified as already held. Alternatives alone and the statistical fallback 高胜率组合 do not trigger the badge.
-- 另有 N 套 means N other builds match. Longer build names use two lines. A tight fit may leave only the icon to make room for stats. Switching to the matching build clears the badge.
+- 另有 N 套 means N other builds match. Short names use one line. Longer names split across two lines that differ by at most one character. Very long names end in an ellipsis. The label avoids card text, stats and the inner border. If space is tight, only the icon appears. If the icon cannot fit either, the badge stays hidden. Switching to the matching build clears the badge.
 - The dark label and arcs follow the offered card’s Silver, Gold or Prismatic tier. The main Augment in the badge keeps its own tier color. With full effects on, two arcs rise from the bottom of the badge and flash once at the top. This adds no extra sound.
 
 ### Win rates and your current build
@@ -105,7 +107,7 @@ In 助手设置 → 符文选卡, preview card layouts, choose full, static or n
 - **Start with an Augment.** In 数据库 → 符文, search by name, mechanic or effect. See which champions often finish games with it and how those games turn out.
 - **Make a build.** On a champion page choose 复制 (Copy) or ＋ 新建 (New). Edit core picks, alternatives, items and strategy. Choose 存为草稿 (Save draft) or 保存并上场 (Save and enable). You can set a default for the champion. Personal builds stay on this PC, with up to four active per champion.
 
-Version 0.2.46 includes China server patch 16.24, data batch 28, through 18 December 2026 at 01:00 Beijing time (UTC+8). It covers **173 champions and 238 Augments**. There are 216 champion-specific guide entries across 104 champions, plus one statistical fallback for every champion, for **389 entries**. The 69 champions without authored guides still have a fallback. After a sync, check 启动与诊断 → 数据更新 for the batch in use.
+Version 0.2.54 includes China server patch 16.24, data batch 28, through 18 December 2026 at 01:00 Beijing time (UTC+8). It covers **173 champions and 238 Augments**. There are 216 champion-specific guide entries across 104 champions, plus one statistical fallback for every champion, for **389 entries**. The 69 champions without authored guides still have a fallback. After a sync, check 启动与诊断 → 数据更新 for the batch in use.
 
 The database keeps the complete list. In a match, up to five builds appear. Guides and enabled personal builds share the first four slots. The final slot is reserved for 高胜率组合, a fallback based on individual Augment and item statistics. **There is no measured win rate for the build as a whole.**
 
@@ -125,13 +127,15 @@ The database keeps the complete list. In a match, up to five builds appear. Guid
 
 ## Updates and troubleshooting
 
-**Upgrade from an earlier version.** Between matches, save any pending edits and click 检查程序更新 at the bottom left. If your version opens a release page or the update fails, [download and run 0.2.46](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.46/HextechAssistant-0.2.46.exe). Confirm the new version number in the lower left. Quit the old app from the tray only if prompted. Skip the uninstall step to keep your data.
+**Upgrade from an earlier version.** Between matches, save any pending edits and click 检查程序更新 at the bottom left. If your version opens a release page or the update fails, [download and run 0.2.54](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/download/v0.2.54/HextechAssistant-0.2.54.exe). Confirm the new version number in the lower left. Quit the old app from the tray only if prompted. Skip the uninstall step to keep your data.
 
 **Automatic checks and installation.** Starting the installed app manually or through League triggers one version check. Restoring it from the tray does not. The lower left shows progress and offers a manual check. A notification also appears for new versions. Save or cancel pending edits first. The app waits for data sync and checks the downloaded file before restarting. Recommendations may briefly disappear if the app restarts during a match. Windows may ask you to confirm.
 
+**If the previous version returns or the background service fails to start**, note the version at the bottom left. If you see 复制诊断信息 or 复制上次异常 at the top right, click it and review the details before sharing them. Version 0.2.54 retries temporary file locks and certain startup conflicts. The earlier version still handles the upgrade to 0.2.54.
+
 **What if a download fails?** Starting with 0.2.38, the updater retries temporary transfer failures up to two times and can resume a partial download during the same attempt if the server supports it. A checksum mismatch aborts installation. Your current version stays installed. When upgrading from an earlier version, the installed updater handles the download. If it fails, get the new EXE from [Releases](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/releases/latest) and run it without uninstalling first.
 
-**What happens to my settings and old versions?** Under the same Windows account, the new version keeps saved settings and personal builds. If launch with League was enabled, it now opens the new version. If it was off, it stays off. Once the new version starts successfully, it cleans up verified older installations and caches. Downloaded EXEs, copies you made elsewhere and files still in use may remain. Use 海斗小抄 in the Start menu going forward. If the download or verification fails, the current version stays in place.
+**What happens to my settings and old versions?** Under the same Windows account, the new version keeps saved settings and personal builds. If launch with League was enabled, it now opens the new version. If it was off, it stays off. The app refreshes the version and uninstall entry in Windows Installed apps. After a successful start, it cleans up verified older installations and caches. Downloaded EXEs, copies you made elsewhere and files still in use may remain. Use 海斗小抄 in the Start menu going forward. If the download or verification fails, the current version stays in place.
 
 **Game data.** [GitHub Actions](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/actions) checks upstream hourly. Verified statistics and matching game definitions go to the [data branch](https://github.com/yuejianli-z/Hextech-ARAM-Cheat-Sheet/tree/data). The app checks hourly while idle and keeps the last valid copy during a match or if a download fails. The date in the footer shows the cutoff for the statistics. The Data Updates page (启动与诊断 → 数据更新) shows the time, batch and last 50 local sync results, including checks that found no new data. New builds from creators are curated separately.
 
@@ -150,7 +154,7 @@ After a verified sync, recommendations drop unavailable augments and completed i
 | Overlays are missing | Confirm that the match is ARAM: Mayhem. Check whether recognition is paused, the game is in Borderless mode and the relevant panel is enabled in 助手设置. |
 | Cards appear without highlights | Check OCR, data status and effect settings. Wait for recognition after rerolling. Ties, missing comparisons and a lack of core matches can leave cards unmarked. |
 | Launching or exiting with League fails | Open the client, click 重新检测 under 启动与诊断 → 游戏联动 and check the two independent switches. |
-| Holding `~` does nothing | Bring the game to the foreground and check the shortcut in settings. The round icon on the right also opens the playbook. |
+| Holding the playbook key does nothing | Bring the game to the foreground and check the key under 助手设置 → 局内显示 → 查看与切换. The round icon on the right also opens the playbook. |
 
 ## Uninstall
 
